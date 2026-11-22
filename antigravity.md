@@ -23,13 +23,46 @@
 
 4. **PromptBuilder, ContextBuilder (builder.py, context.py)**:
    - Динамическая сборка промптов с автогенерацией строгой JSON-схемы по Pydantic-модели (`response_model`).
-   - Управление контекстом и историей диалогов.
+   - Управление контекстом и историей диалогов, сжатие истории (`compress_history_messages`).
 
 5. **ContentMasker (masking.py)**:
    - Маскирование и защитная подстановка чувствительных данных и тегов перед отправкой в LLM.
 
 6. **TokenCounter, UsageMetrics (metrics.py)**:
    - Подсчет токенов и сбор статистики использования API.
+
+7. **Buffer (buffer/)**:
+   - `FileTaskQueue`, `BufferProvider`, `ITaskQueue`: Zero-API обмен задачами через файловый буфер.
+
+8. **Agentic (agentic/)**:
+   - `InteractiveTaskQueue`, `AgentTask`, `AgentSession`, `ConversationPool`: Human-in-the-Loop и мультиагентность.
+
+9. **Providers (providers/)**:
+   - `GoogleGenAIProvider`, `OpenAICompatibleProvider`, `OpenAIRouterProvider`, `KeyPoolProvider`, `GenericCallableProvider`.
+
+10. **Skills (skills/)**:
+    - `SkillRegistry`, `SkillValidator`, источники и метаданные динамических навыков.
+
+11. **Triggers (triggers/)**:
+    - `TriggerRegistry`, `TextCommandTrigger`: текстовые fallback-триггеры.
+
+12. **Chunker (chunker.py)**:
+    - `TextChunker`, `TokenChunker`: нарезка текстов по токенам.
+
+13. **Summarizer (summarizer.py)**:
+    - `HierarchicalProcessor`, `ChainedSummarizer`: Map-Reduce суммаризация.
+
+14. **Tools (tools/)**:
+    - `CliTool`, `CliToolConfig`: оболочка внешних CLI-инструментов.
+
+15. **Integrations (integrations/smolagents/)**:
+    - `WebChatSmolModel`, `BufferSmolModel`, `BaseSmolToolAdapter`, `@agent_tool`, `create_agent_model`.
+
+16. **Teams (teams.py)**:
+    - `AgentTeam`, `AgentSpec`: шаблоны Multi-Agent Teams.
+
+17. **Agent (agent/)**:
+    - Совместимый с `ch_agent` пакет для миграции.
 
 ## Правила использования
 - При работе с ответами LLM всегда использовать RobustLLMParser.

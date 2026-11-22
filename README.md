@@ -220,6 +220,27 @@ for res in results:
 
 ---
 
+### 7. Buffer & Agentic (`chllm.buffer`, `chllm.agentic`)
+- `FileTaskQueue`, `BufferProvider`: Zero-API обмен задачами через файловый буфер.
+- `InteractiveTaskQueue`, `AgentTask`, `AgentSession`: Human-in-the-Loop и мультиагентность.
+
+### 8. Providers (`chllm.providers`)
+- `GoogleGenAIProvider`, `OpenAICompatibleProvider`, `OpenAIRouterProvider`, `KeyPoolProvider`.
+
+### 9. Skills & Triggers (`chllm.skills`, `chllm.triggers`)
+- `SkillRegistry`, `SkillValidator`, `TriggerRegistry`, `TextCommandTrigger`.
+
+### 10. Chunker & Summarizer (`chllm.chunker`, `chllm.summarizer`)
+- `TextChunker`, `TokenChunker`, `HierarchicalProcessor`, `ChainedSummarizer`.
+
+### 11. CLI Tools (`chllm.tools`)
+- `CliTool`, `CliToolConfig`: оболочка внешних CLI-инструментов.
+
+### 12. smolagents Integration (`chllm.integrations.smolagents`, `chllm.agent`)
+- `WebChatSmolModel`, `BufferSmolModel`, `BaseSmolToolAdapter`, `@agent_tool`, `AgentTeam`.
+
+---
+
 ## 🏗 Архитектура
 
 Библиотека строго следует принципу **Dependency Inversion**:

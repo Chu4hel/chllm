@@ -385,6 +385,7 @@ tokens = [
 [package.dev-dependencies]
 dev = [
     { name = "chutils", extra = ["rich"] },
+    { name = "google-genai" },
     { name = "httpx" },
     { name = "mypy" },
     { name = "pytest" },
@@ -397,8 +398,8 @@ dev = [
 requires-dist = [
     { name = "chutils", marker = "extra == 'all'", specifier = ">=3.5.0" },
     { name = "chutils", marker = "extra == 'chutils'", specifier = ">=3.5.0" },
-    { name = "google-genai", marker = "extra == 'all'", specifier = ">=0.1.0" },
-    { name = "google-genai", marker = "extra == 'gemini'", specifier = ">=0.1.0" },
+    { name = "google-genai", marker = "extra == 'all'", specifier = ">=3.12.0" },
+    { name = "google-genai", marker = "extra == 'gemini'", specifier = ">=3.12.0" },
     { name = "httpx", marker = "extra == 'all'", specifier = ">=0.27.0" },
     { name = "httpx", marker = "extra == 'router'", specifier = ">=0.27.0" },
     { name = "pydantic", specifier = ">=2.14.4" },
@@ -413,6 +414,7 @@ provides-extras = ["chutils", "tokens", "gemini", "router", "smolagents", "all"]
 [package.metadata.requires-dev]
 dev = [
     { name = "chutils", extras = ["rich"], specifier = ">=3.5.0" },
+    { name = "google-genai", specifier = ">=3.12.0" },
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "mypy", specifier = ">=1.10.0" },
     { name = "pytest", specifier = ">=8.0.0" },

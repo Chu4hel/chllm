@@ -56,7 +56,7 @@ class GeminiThinkingConfig(BaseModel):
 
     thinking_level: str | None = Field(
         default=None,
-        description="Уровень размышлений (например, 'LOW', 'MEDIUM', 'HIGH', 'MINIMAL').",
+        description="Уровень размышлений (например, 'LOW', 'MEDIUM', 'HIGH', 'XHIGH', 'MINIMAL').",
     )
     thinking_budget: int | None = Field(
         default=None,
@@ -86,6 +86,7 @@ class GoogleGenAIProvider:
         max_timeout: float = 1200.0,
         tokens_per_second: float = 18.0,
         logger: Any | None = None,
+        api_version: str | None = "v1beta",
     ) -> None:
         """Инициализирует GoogleGenAIProvider.
 
@@ -103,6 +104,8 @@ class GoogleGenAIProvider:
             max_timeout: Максимальный потолок таймаута (сек).
             tokens_per_second: Пессимистичная скорость генерации (токенов/сек).
             logger: Пользовательский логгер.
+            api_version: Версия Gemini API (по умолчанию 'v1beta' для совместимости
+                с google-genai 2.x; None — версия по умолчанию SDK, в 3.x это 'v1').
         """
         self.model = model
         self.api_key = api_key
@@ -116,6 +119,7 @@ class GoogleGenAIProvider:
         self.max_timeout = max_timeout
         self.tokens_per_second = tokens_per_second
         self.logger = logger or setup_logger("chllm.providers.google_genai")
+        self.api_version = api_version
 
         if client is not None:
             self._client = client
@@ -133,18 +137,20 @@ class GoogleGenAIProvider:
                 "pip install 'chllm[gemini]' или pip install google-genai"
             ) from err
 
-        http_options = None
-        if self.proxy_url:
-            httpx_config: dict[str, Any] = {
-                "http2": False,
-                "headers": {"Connection": "close"},
-                "proxy": self.proxy_url,
-            }
-            http_options = types.HttpOptions(
-                api_version="v1beta",
-                client_args=httpx_config,
-                async_client_args=httpx_config,
-            )
+        http_options: Any = None
+        if self.proxy_url or self.api_version is not None:
+            options_kwargs: dict[str, Any] = {}
+            if self.api_version is not None:
+                options_kwargs["api_version"] = self.api_version
+            if self.proxy_url:
+                httpx_config: dict[str, Any] = {
+                    "http2": False,
+                    "headers": {"Connection": "close"},
+                    "proxy": self.proxy_url,
+                }
+                options_kwargs["client_args"] = httpx_config
+                options_kwargs["async_client_args"] = httpx_config
+            http_options = types.HttpOptions(**options_kwargs)
 
         return genai.Client(api_key=self.api_key, http_options=http_options)
 

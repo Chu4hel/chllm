@@ -254,3 +254,31 @@ async def test_check_connection_and_close():
 
     await provider.close()
     mock_client.aio.aclose.assert_called_once()
+
+
+def test_init_client_api_version_and_proxy(monkeypatch):
+    """Проверка передачи api_version и прокси-конфига в HttpOptions."""
+    import google.genai as genai
+
+    captured: dict[str, object] = {}
+
+    class FakeClient:
+        def __init__(self, api_key=None, http_options=None):
+            captured["api_key"] = api_key
+            captured["http_options"] = http_options
+
+    monkeypatch.setattr(genai, "Client", FakeClient)
+
+    GoogleGenAIProvider(api_key="test-key", proxy_url="http://127.0.0.1:8080")
+    default_options = captured["http_options"]
+    assert default_options.api_version == "v1beta"
+    assert default_options.client_args["proxy"] == "http://127.0.0.1:8080"
+    assert default_options.async_client_args["proxy"] == "http://127.0.0.1:8080"
+
+    GoogleGenAIProvider(api_key="test-key", api_version="v1")
+    v1_options = captured["http_options"]
+    assert v1_options.api_version == "v1"
+    assert v1_options.client_args is None
+
+    GoogleGenAIProvider(api_key="test-key", api_version=None)
+    assert captured["http_options"] is None

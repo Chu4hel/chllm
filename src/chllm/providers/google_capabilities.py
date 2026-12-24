@@ -59,4 +59,6 @@ def model_supports_vision(model_name: str) -> bool:
     excluded = ("embedding", "aqa", "imagen", "veo", "lyria", "tts")
     if any(token in name for token in excluded):
         return False
+    if name in ("gemini-flash-latest", "gemini-flash-lite-latest"):
+        return True
     return name.startswith(("gemini-1.5", "gemini-2", "gemini-3", "gemini-exp"))

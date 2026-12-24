@@ -90,7 +90,8 @@ def _parse_data_url(value: str) -> NormalizedImage:
         raise InvalidRequestError(f"Ожидался MIME-тип image/*, получен '{mime_type}'.")
     if "base64" in meta_parts[1:]:
         try:
-            data = base64.b64decode(payload, validate=True)
+            decoded_payload = urllib.parse.unquote_to_bytes(payload)
+            data = base64.b64decode(decoded_payload, validate=True)
         except (binascii.Error, ValueError) as exc:
             raise InvalidRequestError("Не удалось декодировать base64 в data URL изображения.") from exc
     else:

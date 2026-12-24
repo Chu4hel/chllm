@@ -22,7 +22,7 @@
 ## 📦 Установка
 
 ```bash
-# Базовая установка (только Pydantic)
+# Базовая установка (Pydantic и PyYAML)
 pip install chllm
 # или через uv
 uv add chllm
@@ -69,20 +69,23 @@ uv add "chllm[all]"
 Готовые провайдеры для быстрого старта с протоколом `LLMProvider`:
 - `GenericCallableProvider`: оборачивает любую функцию или корутину `async def (payload) -> response`.
 - `OpenAICompatibleProvider`: адаптер для любых OpenAI-совместимых клиентов (`AsyncOpenAI`, LiteLLM, vLLM, Ollama, DeepSeek).
+- `OpenAIRouterProvider`: прямой HTTP-клиент для OpenAI-совместимых шлюзов и роутеров через `httpx`.
+- `GoogleGenAIProvider`: провайдер для Google Gemini через SDK `google-genai`.
+- `KeyPoolProvider`: пул ключей с прозрачной ротацией при лимитах и квотах.
 
-### 4. Prompt & Context Builders (`chllm.builder`, `chllm.context`)
+### 5. Prompt & Context Builders (`chllm.builder`, `chllm.context`)
 - `PromptBuilder`: динамическая сборка промптов, контекста и данных, а также автоматическая генерация инструкций со строгой JSON-схемой из Pydantic-моделей (`response_model`).
 - `ContextBuilder`: управление цепочкой контекста диалогов (Chain Context / Full Context).
 
-### 5. ContentMasker (`chllm.masking`)
+### 6. ContentMasker (`chllm.masking`)
 Защита системного синтаксиса и чувствительных участков текста:
 - Маскирует переменные (например, `[MCname]`, `%(user)s`, `{b}...{/b}`) в плейсхолдеры вида `[[[VAR_0]]]`.
 - Модель видит структуру предложения, но физически не может повредить или перевести системные теги.
 - Корректная сортировка паттернов по длине для предотвращения коллизий.
 
-### 6. Metrics & Token Estimation (`chllm.metrics`)
+### 7. Metrics & Token Estimation (`chllm.metrics`)
 Контроль расхода токенов:
-- `TokenCounter`: поддержка эвристического расчета для русского и английского языков, а также токенизатора `tiktoken`.
+- `TokenCounter`: поддержка эвристического расчета для русского и английского языков, а также токенизатора `tiktoken` (если установлен extra `tokens`; при его отсутствии используется эвристика).
 - `estimate_completion_tokens`: прогнозирование объема ответа с учетом коэффициента языкового расширения и оверхеда схемы.
 
 ---
@@ -220,24 +223,33 @@ for res in results:
 
 ---
 
-### 7. Buffer & Agentic (`chllm.buffer`, `chllm.agentic`)
+### 8. Buffer & Agentic (`chllm.buffer`, `chllm.agentic`)
 - `FileTaskQueue`, `BufferProvider`: Zero-API обмен задачами через файловый буфер.
 - `InteractiveTaskQueue`, `AgentTask`, `AgentSession`: Human-in-the-Loop и мультиагентность.
 
-### 8. Providers (`chllm.providers`)
-- `GoogleGenAIProvider`, `OpenAICompatibleProvider`, `OpenAIRouterProvider`, `KeyPoolProvider`.
+### 9. Providers (`chllm.providers`)
+- `GenericCallableProvider`, `OpenAICompatibleProvider`, `OpenAIRouterProvider`, `GoogleGenAIProvider`, `KeyPoolProvider`.
 
-### 9. Skills & Triggers (`chllm.skills`, `chllm.triggers`)
+### 10. Skills & Triggers (`chllm.skills`, `chllm.triggers`)
 - `SkillRegistry`, `SkillValidator`, `TriggerRegistry`, `TextCommandTrigger`.
 
-### 10. Chunker & Summarizer (`chllm.chunker`, `chllm.summarizer`)
+### 11. Chunker & Summarizer (`chllm.chunker`, `chllm.summarizer`)
 - `TextChunker`, `TokenChunker`, `HierarchicalProcessor`, `ChainedSummarizer`.
 
-### 11. CLI Tools (`chllm.tools`)
+### 12. CLI Tools (`chllm.tools`)
 - `CliTool`, `CliToolConfig`: оболочка внешних CLI-инструментов.
 
-### 12. smolagents Integration (`chllm.integrations.smolagents`, `chllm.agent`)
+### 13. smolagents Integration (`chllm.integrations.smolagents`, `chllm.agent`)
 - `WebChatSmolModel`, `BufferSmolModel`, `BaseSmolToolAdapter`, `@agent_tool`, `AgentTeam`.
+
+---
+
+## 🧭 Политика стабильности API
+
+- **Стабильный публичный API** — имена, экспортируемые из корневого пакета `chllm` (`chllm.__all__`), включая протокол `LLMProvider`, исключения и модели.
+- **Внутренние модули** (`_*.py`, вспомогательные модули провайдеров вроде `providers/error_handling.py`, `providers/google_errors.py`, `providers/google_capabilities.py`, `integrations/smolagents/_coroutines.py`) не являются публичным API и могут изменяться без предупреждения.
+- **Периферийные подсистемы** (`chllm.agentic`, `chllm.buffer`, `chllm.skills`, `chllm.triggers`, `chllm.integrations`, слой совместимости `chllm.agent`) развиваются вместе с пакетом, но могут меняться быстрее ядра.
+- До версии 1.0 возможны обратно несовместимые изменения в минорных релизах; они фиксируются в описании релиза.
 
 ---
 

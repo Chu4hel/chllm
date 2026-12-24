@@ -12,9 +12,9 @@ from collections.abc import Mapping, Sequence
 from typing import Any, NoReturn
 
 from .._logging import setup_logger
-from ..exceptions import ContentBlockedError, EmptyResponseError, InvalidRequestError
+from ..exceptions import ContentBlockedError, EmptyResponseError, InvalidRequestError, UnsupportedCapabilityError
 from ..metrics import UsageMetrics
-from ..multimodal import ImageInput, build_openai_multimodal_messages
+from ..multimodal import ImageInput, build_openai_multimodal_messages, messages_contain_images
 from ..utils import mask_proxy_url
 from .error_handling import build_openai_raw_fragment, handle_openai_api_error
 
@@ -249,6 +249,9 @@ class OpenAIRouterProvider:
         elif system_instruction:
             # Не мутируем переданный список и не теряем системную инструкцию.
             messages = [{"role": "system", "content": system_instruction}, *messages]
+
+        if self.supports_vision is False and messages_contain_images(messages):
+            raise UnsupportedCapabilityError(f"Модель '{self.model}' не поддерживает vision/изображения")
 
         session_id = self._create_request_session_id()
 

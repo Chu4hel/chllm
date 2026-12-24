@@ -15,6 +15,7 @@ from ..multimodal import (
     build_gemini_content,
     build_gemini_contents_from_messages,
     coerce_gemini_contents,
+    messages_contain_images,
     split_gemini_system_instruction,
 )
 from .google_capabilities import model_supports_thinking, model_supports_vision
@@ -85,6 +86,38 @@ def _build_gemini_raw_fragment(response: Any) -> str | None:
         if isinstance(block_reason_message, str) and block_reason_message:
             parts.append(f"block_reason_message={block_reason_message[:200]}")
     return "; ".join(parts)[:500] if parts else None
+
+
+def _estimate_contents_text_length(contents: Any) -> int:
+    """Оценивает длину текста в объекте contents Gemini для расчёта таймаута.
+
+    Учитываются только текстовые части: строки, Content/Part с ``text`` и их
+    списки; вложения изображений длину не увеличивают.
+
+    Args:
+        contents: Строка, Content/Part или список таковых.
+
+    Returns:
+        Суммарная длина текстовых частей в символах.
+    """
+    if contents is None:
+        return 0
+    if isinstance(contents, str):
+        return len(contents)
+    if isinstance(contents, Mapping):
+        return sum(_estimate_contents_text_length(contents.get(key)) for key in ("text", "content", "parts"))
+    if isinstance(contents, (list, tuple)):
+        return sum(_estimate_contents_text_length(item) for item in contents)
+    text = getattr(contents, "text", None)
+    if isinstance(text, str):
+        return len(text)
+    parts = getattr(contents, "parts", None)
+    if parts:
+        return _estimate_contents_text_length(parts)
+    content = getattr(contents, "content", None)
+    if content is not None and content is not contents:
+        return _estimate_contents_text_length(content)
+    return 0
 
 
 class GeminiThinkingConfig(BaseModel):
@@ -363,7 +396,12 @@ class GoogleGenAIProvider:
         )
 
         # 2. Расчет динамического таймаута
-        est_tokens = expected_output_tokens if expected_output_tokens is not None else max(1500, int(len(prompt) / 4.0))
+        if expected_output_tokens is not None:
+            est_tokens = expected_output_tokens
+        elif contents is not None:
+            est_tokens = max(1500, int(_estimate_contents_text_length(contents) / 4.0))
+        else:
+            est_tokens = max(1500, int(len(prompt) / 4.0))
         dynamic_timeout = self.calculate_dynamic_timeout(est_tokens)
 
         # 3. Вызов API с автоматическим повтором при сбое thinking
@@ -444,12 +482,41 @@ class GoogleGenAIProvider:
         """
         if self.supports_vision is not False:
             return
-        for message in messages:
-            content = message.get("content")
-            if isinstance(content, list) and any(
-                isinstance(block, Mapping) and block.get("type") == "image_url" for block in content
-            ):
-                raise UnsupportedCapabilityError(f"Модель '{self.model}' не поддерживает vision/изображения")
+        if messages_contain_images(messages):
+            raise UnsupportedCapabilityError(f"Модель '{self.model}' не поддерживает vision/изображения")
+
+    def _ensure_native_vision_supported(self, value: Any) -> None:
+        """Проверяет native Content/Part на вложения-изображения при ``supports_vision=False``.
+
+        Args:
+            value: Content, Part или список таковых.
+
+        Raises:
+            UnsupportedCapabilityError: Если найден image-фрагмент при запрете vision.
+        """
+        if self.supports_vision is not False:
+            return
+        items = value if isinstance(value, list) else [value]
+        for item in items:
+            parts = getattr(item, "parts", None) or [item]
+            for part in parts:
+                for blob_attr in ("inline_data", "file_data"):
+                    blob = getattr(part, blob_attr, None)
+                    mime = getattr(blob, "mime_type", None) or ""
+                    if isinstance(mime, str) and mime.startswith("image/"):
+                        raise UnsupportedCapabilityError(f"Модель '{self.model}' не поддерживает vision/изображения")
+
+    def _merge_system_instruction(self, instruction: str | None) -> str | None:
+        """Объединяет инструкцию экземпляра с инструкцией запроса, не теряя первую.
+
+        Args:
+            instruction: Системная инструкция, переданная в запросе.
+
+        Returns:
+            Объединённая инструкция или None, если обе отсутствуют.
+        """
+        parts = [part for part in (self.system_instruction, instruction) if part]
+        return "\n\n".join(parts) if parts else None
 
     async def _generate_from_messages(
         self,
@@ -471,7 +538,7 @@ class GoogleGenAIProvider:
         self._ensure_vision_supported(messages)
         message_system, dialog = split_gemini_system_instruction(messages)
         parts = [part for part in (str(system_instruction) if system_instruction else None, message_system) if part]
-        merged_system = "\n\n".join(parts) if parts else None
+        merged_system = self._merge_system_instruction("\n\n".join(parts) if parts else None)
         contents = build_gemini_contents_from_messages(dialog)
         if not contents:
             return await self.generate("", system_instruction=merged_system)
@@ -497,6 +564,7 @@ class GoogleGenAIProvider:
                 return await self._generate_from_messages(data)
             coerced_list = coerce_gemini_contents(data)
             if coerced_list is not None:
+                self._ensure_native_vision_supported(coerced_list)
                 return await self.generate(contents=coerced_list)
             raise InvalidRequestError(
                 "Список данных должен состоять только из строк, словарей сообщений или Content/Part Gemini."
@@ -512,9 +580,11 @@ class GoogleGenAIProvider:
                 return await self._generate_from_messages([data])
             prompt = str(data.get("prompt") or data.get("content") or data)
             sys_prompt = data.get("system_instruction") or data.get("system_prompt")
-            return await self.generate(prompt, system_instruction=str(sys_prompt) if sys_prompt else None)
+            merged = self._merge_system_instruction(str(sys_prompt) if sys_prompt else None)
+            return await self.generate(prompt, system_instruction=merged)
         coerced = coerce_gemini_contents(data)
         if coerced is not None:
+            self._ensure_native_vision_supported(coerced)
             return await self.generate(contents=coerced)
         return await self.generate(str(data))
 

@@ -188,6 +188,24 @@ def normalize_images(images: Sequence[ImageInput]) -> list[NormalizedImage]:
     return [normalize_image(image) for image in images]
 
 
+def messages_contain_images(messages: Sequence[Mapping[str, Any]]) -> bool:
+    """Проверяет, содержат ли сообщения Chat API блоки изображений.
+
+    Args:
+        messages: Сообщения с ролями и контентом.
+
+    Returns:
+        True, если в content-блоках есть image_url.
+    """
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, list) and any(
+            isinstance(block, Mapping) and block.get("type") == "image_url" for block in content
+        ):
+            return True
+    return False
+
+
 def image_to_data_url(image: NormalizedImage) -> str:
     """Преобразует нормализованное изображение в data URL.
 

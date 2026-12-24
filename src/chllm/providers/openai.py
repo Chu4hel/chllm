@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any, NoReturn
 
-from ..exceptions import ContentBlockedError, EmptyResponseError, InvalidRequestError
-from ..multimodal import ImageInput, build_openai_multimodal_messages
+from ..exceptions import ContentBlockedError, EmptyResponseError, InvalidRequestError, UnsupportedCapabilityError
+from ..multimodal import ImageInput, build_openai_multimodal_messages, messages_contain_images
 from .error_handling import build_openai_raw_fragment, handle_openai_api_error
 
 
@@ -98,6 +98,9 @@ class OpenAICompatibleProvider:
                 messages.append({"role": "user", "content": prompt})
         else:
             messages = [{"role": "user", "content": str(data)}]
+
+        if self.supports_vision is False and messages_contain_images(messages):
+            raise UnsupportedCapabilityError(f"Модель '{self.model}' не поддерживает vision/изображения")
 
         try:
             response = await self.client.chat.completions.create(

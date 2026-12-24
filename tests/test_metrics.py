@@ -1,5 +1,3 @@
-import pytest
-
 from chllm.metrics import TokenCounter, UsageMetrics
 
 
@@ -47,7 +45,6 @@ def test_token_counter_with_dict():
     assert counter.count(data) == 5
 
 
-@pytest.mark.skip(reason="Требует tiktoken, проверим позже")
 def test_tiktoken_counter():
     counter = TokenCounter(strategy="tiktoken", model="gpt-4")
     assert counter.count("Hello world") > 0

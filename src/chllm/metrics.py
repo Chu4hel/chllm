@@ -56,6 +56,8 @@ class TokenCounter:
         """
         self._strategy = strategy
         self._model = model
+        self._encoding: Any | None = None
+        self._encoding_loaded = False
 
         # Константы по умолчанию (символов на токен)
         default_ratios = {"en": 2.5, "ru": 2.5, "default": 3.5}
@@ -81,11 +83,12 @@ class TokenCounter:
         # Превращаем данные в строку для оценки
         text = self._to_string(data)
 
-        if self._strategy == "heuristic":
-            # Если язык не указан, используем 'default'
-            return self._heuristic_count(text, language or "default")
+        if self._strategy == "tiktoken":
+            encoding = self._get_tiktoken_encoding()
+            if encoding is not None:
+                return len(encoding.encode(text))
 
-        # TODO: Реализовать интеграцию с tiktoken при необходимости
+        # Если язык не указан, используем 'default'
         return self._heuristic_count(text, language or "default")
 
     def estimate_completion_tokens(
@@ -114,6 +117,30 @@ class TokenCounter:
             total_chars += item_len + per_item_overhead_chars
 
         return self.count(" " * int(total_chars), language=language)
+
+    def _get_tiktoken_encoding(self) -> Any | None:
+        """Лениво загружает кодировку tiktoken для выбранной модели.
+
+        Returns:
+            Объект Encoding или None, если tiktoken не установлен или модель неизвестна.
+        """
+        if self._encoding_loaded:
+            return self._encoding
+        self._encoding_loaded = True
+
+        try:
+            import tiktoken
+        except ImportError:
+            return None
+
+        try:
+            self._encoding = tiktoken.encoding_for_model(self._model or "gpt-4")
+        except (KeyError, ValueError):
+            try:
+                self._encoding = tiktoken.get_encoding("cl100k_base")
+            except (KeyError, ValueError):
+                self._encoding = None
+        return self._encoding
 
     def _heuristic_count(self, text: str, language: str) -> int:
         """Оценивает количество токенов по количеству символов."""

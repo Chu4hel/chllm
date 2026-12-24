@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -102,9 +103,10 @@ def _extract_retry_after(response: Any) -> float | None:
         return None
     try:
         delay = float(text)
-        return delay if delay >= 0 else None
     except ValueError:
         pass
+    else:
+        return delay if math.isfinite(delay) and delay >= 0 else None
     try:
         parsed = parsedate_to_datetime(text)
     except (TypeError, ValueError):
@@ -301,7 +303,11 @@ def handle_openai_api_error(e: BaseException) -> NoReturn:
         "quota exceeded",
         "free tier quota exhausted",
     )
-    structured_quota = bool(structured_codes & {"insufficient_quota", "quota_exceeded"})
+    # insufficient_quota (баланс/биллинг) — всегда исчерпанная квота.
+    # Общий quota_exceeded не должен перебивать явные признаки минутного лимита.
+    structured_quota = "insufficient_quota" in structured_codes or (
+        "quota_exceeded" in structured_codes and retry_delay_match is None and not is_explicit_rate_limit
+    )
     is_daily_quota = structured_quota or (
         any(kw in full_text for kw in quota_keywords) and retry_delay_match is None and not is_explicit_rate_limit
     )

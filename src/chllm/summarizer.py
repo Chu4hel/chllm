@@ -242,7 +242,13 @@ class HierarchicalProcessor:
             await self._notify_progress(on_progress, "single", 1, 1)
             single_template = self.config.single_prompt_template or self.config.map_prompt_template
             prompt = self._format_prompt(single_template, chunks[0], index=1, total=1)
-            result = await self._orchestrator.execute_single(prompt)
+            try:
+                result = await self._orchestrator.execute_single(prompt)
+            except Exception as e:
+                self._logger.error("Ошибка при обработке одиночного чанка: %s", e)
+                if self.config.fail_on_chunk_error:
+                    raise CHLLMError(f"Ошибка обработки чанка 1: {e}") from e
+                return ""
             return result or ""
 
         # 2. Фаза Map: параллельная или последовательная обработка чанков
@@ -492,12 +498,24 @@ class ChainedSummarizer(HierarchicalProcessor):
             single_template = self.config.single_prompt_template or self.config.map_prompt_template
             prompt = self._format_prompt(single_template, chunks[0], index=1, total=1)
             await self._notify_progress(on_progress, "refine", 1, 1)
-            result = await self._orchestrator.execute_single(prompt)
+            try:
+                result = await self._orchestrator.execute_single(prompt)
+            except Exception as e:
+                self._logger.error("Ошибка при обработке одиночного чанка: %s", e)
+                if self.config.fail_on_chunk_error:
+                    raise CHLLMError(f"Ошибка обработки чанка 1: {e}") from e
+                return ""
             return result or ""
 
         # Шаг 1: Начальная выжимка первого чанка
         first_prompt = self._format_prompt(self.config.map_prompt_template, chunks[0], index=1, total=total)
-        current_summary = await self._orchestrator.execute_single(first_prompt) or ""
+        try:
+            current_summary = await self._orchestrator.execute_single(first_prompt) or ""
+        except Exception as e:
+            self._logger.error("Ошибка при уточняющей суммаризации чанка 1/%d: %s", total, e)
+            if self.config.fail_on_chunk_error:
+                raise CHLLMError(f"Ошибка в этапе refine на чанке 1: {e}") from e
+            current_summary = ""
         await self._notify_progress(on_progress, "refine", 1, total)
 
         # Шаг 2..N: Последовательное уточнение

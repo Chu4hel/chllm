@@ -2,31 +2,38 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
 from typing import Any, NoReturn
 
 from ..exceptions import ContentBlockedError, EmptyResponseError, InvalidRequestError, UnsupportedCapabilityError
 from ..multimodal import ImageInput, build_openai_multimodal_messages, messages_contain_images
-from .error_handling import build_openai_raw_fragment, handle_openai_api_error
+from .error_handling import build_openai_raw_fragment, build_response_fragment, handle_openai_api_error
 
 
-def _build_response_fragment(response: Any) -> str | None:
-    """Формирует ограниченный диагностический фрагмент ответа без choices."""
-    if response is None:
-        return None
-    dump = getattr(response, "model_dump", None)
-    if callable(dump):
-        try:
-            data = dump()
-        except Exception:
-            data = None
-        if data is not None:
-            return json.dumps(data, ensure_ascii=False, default=str)[:500]
-    if isinstance(response, Mapping):
-        return json.dumps(dict(response), ensure_ascii=False, default=str)[:500]
-    text = str(response)
-    return text[:500] if text else None
+def _native_content_has_image(value: object) -> bool:
+    """Проверяет нативные объекты (например, Gemini Content/Part) на изображения."""
+    if isinstance(value, (list, tuple)):
+        return any(_native_content_has_image(item) for item in value)
+    if isinstance(value, Mapping):
+        parts = value.get("parts")
+        if isinstance(parts, (list, tuple)):
+            return any(_native_content_has_image(part) for part in parts)
+        for blob_attr in ("inline_data", "file_data", "inlineData", "fileData"):
+            blob = value.get(blob_attr)
+            if isinstance(blob, Mapping):
+                mime = blob.get("mime_type") or blob.get("mimeType")
+                if isinstance(mime, str) and mime.startswith("image/"):
+                    return True
+        return False
+    parts = getattr(value, "parts", None)
+    items = parts if isinstance(parts, (list, tuple)) else [value]
+    for item in items:
+        for blob_attr in ("inline_data", "file_data"):
+            blob = getattr(item, blob_attr, None)
+            mime = getattr(blob, "mime_type", None) if blob is not None else None
+            if isinstance(mime, str) and mime.startswith("image/"):
+                return True
+    return False
 
 
 class OpenAICompatibleProvider:
@@ -98,6 +105,10 @@ class OpenAICompatibleProvider:
             elif all(isinstance(item, str) for item in data):
                 messages = [{"role": "user", "content": "\n".join(data)}]
             else:
+                if _native_content_has_image(data):
+                    raise UnsupportedCapabilityError(
+                        f"Модель '{self.model}' не поддерживает нативные объекты с изображениями"
+                    )
                 raise InvalidRequestError("Список данных должен состоять только из строк или словарей сообщений.")
         elif isinstance(data, dict):
             if isinstance(data.get("messages"), list):
@@ -109,13 +120,23 @@ class OpenAICompatibleProvider:
                 prepared.extend(messages_data)
                 messages = prepared
             elif "role" in data and "content" in data:
-                messages = [data]
+                sys_prompt = data.get("system_instruction") or data.get("system_prompt")
+                message_data = {
+                    key: value for key, value in data.items() if key not in ("system_instruction", "system_prompt")
+                }
+                messages = (
+                    [{"role": "system", "content": str(sys_prompt)}, message_data] if sys_prompt else [message_data]
+                )
             else:
                 prompt = str(data.get("prompt") or data.get("content") or data)
                 sys_prompt = data.get("system_instruction") or data.get("system_prompt")
                 messages = [{"role": "system", "content": str(sys_prompt)}] if sys_prompt else []
                 messages.append({"role": "user", "content": prompt})
         else:
+            if _native_content_has_image(data):
+                raise UnsupportedCapabilityError(
+                    f"Модель '{self.model}' не поддерживает нативные объекты с изображениями"
+                )
             messages = [{"role": "user", "content": str(data)}]
 
         if self.supports_vision is False and messages_contain_images(messages):
@@ -135,7 +156,7 @@ class OpenAICompatibleProvider:
                     "Ответ OpenAI-совместимого API пустой: отсутствует список choices.",
                     finish_reason=None,
                     content_length=0,
-                    raw_fragment=_build_response_fragment(response),
+                    raw_fragment=build_response_fragment(response),
                     provider="openai",
                 )
 

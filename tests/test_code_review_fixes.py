@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import stat
 import sys
-import time
+import threading
 import types
 from collections.abc import Sequence
 from typing import Any
@@ -788,15 +788,142 @@ async def test_reduce_intermediate_error_respects_flag(
 
 
 # ---------------------------------------------------------------------------
+# Пятый раунд замечаний CodeRabbit (PR #5)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_execute_structured_checks_vision_before_reading_images(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Провайдер с supports_vision=False получает UnsupportedCapabilityError до чтения файлов."""
+    import chllm.orchestrator as orchestrator_module
+
+    calls = {"n": 0}
+
+    def fail_normalize(image: object) -> object:
+        calls["n"] += 1
+        raise OSError("unreadable image")
+
+    monkeypatch.setattr(orchestrator_module, "normalize_image", fail_normalize)
+
+    class _Provider:
+        supports_vision = False
+
+        def pack_single_prompt(self, prompt: str) -> str:
+            return prompt
+
+        def pack_multimodal_prompt(self, prompt: str, images: Sequence[object]) -> str:
+            return prompt
+
+        async def execute(self, data: object) -> str:
+            return "ok"
+
+    orchestrator = Orchestrator(_Provider())
+    with pytest.raises(UnsupportedCapabilityError):
+        await orchestrator.execute_structured("Prompt", _Product, images=["missing.png"])
+    assert calls["n"] == 0
+
+
+def test_model_supports_vision_normalizes_vertex_resource_names() -> None:
+    """Ресурсные имена Vertex AI и сокращение google/ нормализуются перед проверкой семейства."""
+    assert model_supports_vision("publishers/google/models/gemini-2.5-flash") is True
+    assert (
+        model_supports_vision("projects/my-proj/locations/us-central1/publishers/google/models/gemini-2.5-flash")
+        is True
+    )
+    assert model_supports_vision("google/gemini-2.5-flash") is True
+    assert model_supports_vision("publishers/google/models/gemini-2.5-flash-preview-tts") is False
+    assert model_supports_vision("publishers/google/models/text-embedding-004") is False
+
+
+@pytest.mark.asyncio
+async def test_google_generate_rejects_dict_contents_with_image_when_vision_disabled() -> None:
+    """Словарная форма contents с inline_data-изображением отклоняется при supports_vision=False."""
+    mock_client = MagicMock()
+    generate = AsyncMock()
+    mock_client.aio.models.generate_content = generate
+    provider = GoogleGenAIProvider(client=mock_client, supports_vision=False)
+    contents = {
+        "role": "user",
+        "parts": [{"inline_data": {"mime_type": "image/png", "data": b"\x89PNG\r\n\x1a\nfake"}}],
+    }
+
+    with pytest.raises(UnsupportedCapabilityError):
+        await provider.generate(contents=contents)
+    generate.assert_not_awaited()
+
+    mock_response = MagicMock()
+    mock_response.text = "ok"
+    generate = AsyncMock(return_value=mock_response)
+    mock_client.aio.models.generate_content = generate
+    text_contents = {"role": "user", "parts": [{"text": "привет"}]}
+    assert await provider.generate(contents=text_contents) == "ok"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload_kind", ["list", "messages_dict", "single_message"])
+async def test_pool_skips_visionless_provider_for_ready_messages(payload_kind: str) -> None:
+    """Готовые сообщения с image_url пропускают провайдера без vision и сохраняют структуру."""
+    text_only = _PoolStubProvider("textonly", supports_vision=False)
+    vision = _PoolStubProvider("vision", supports_vision=True)
+    pool = KeyPoolProvider.from_providers([text_only, vision], strategy=RotationStrategy.ROUND_ROBIN)
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "опиши"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            ],
+        }
+    ]
+    if payload_kind == "list":
+        payload: object = messages
+    elif payload_kind == "messages_dict":
+        payload = {"messages": messages}
+    else:
+        payload = messages[0]
+
+    result = await pool.execute(payload)
+
+    assert result == f"vision:{payload}"
+    assert text_only.received == []
+    assert vision.received == [payload]
+
+
+@pytest.mark.asyncio
+async def test_pool_continues_after_provider_rejects_images_in_ready_messages() -> None:
+    """UnsupportedCapabilityError от провайдера на готовых сообщениях с картинкой ротирует пул."""
+    rejecting = _PoolStubProvider("rejecting", supports_vision=None)
+    rejecting.execute = AsyncMock(side_effect=UnsupportedCapabilityError("no images"))  # type: ignore[method-assign]
+    vision = _PoolStubProvider("vision", supports_vision=True)
+    pool = KeyPoolProvider.from_providers([rejecting, vision], strategy=RotationStrategy.ROUND_ROBIN)
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "опиши"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            ],
+        }
+    ]
+
+    result = await pool.execute(messages)
+
+    assert result == f"vision:{messages}"
+    assert rejecting.received == []
+    assert vision.received == [messages]
+
+
+# ---------------------------------------------------------------------------
 # Четвёртый раунд замечаний CodeRabbit (PR #5)
 # ---------------------------------------------------------------------------
 
 
 def test_tiktoken_loading_timeout_falls_back_to_heuristic(monkeypatch: pytest.MonkeyPatch) -> None:
     """Зависшая загрузка кодировки не блокирует count: используется эвристика."""
+    release = threading.Event()
 
     def slow(model: str) -> Any:
-        time.sleep(0.5)
+        release.wait(1.0)
         return object()
 
     fake_module = types.ModuleType("tiktoken")
@@ -804,19 +931,27 @@ def test_tiktoken_loading_timeout_falls_back_to_heuristic(monkeypatch: pytest.Mo
     fake_module.get_encoding = slow  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "tiktoken", fake_module)
     monkeypatch.setattr(metrics_module, "_TIKTOKEN_LOAD_TIMEOUT", 0.05)
+    monkeypatch.setattr(metrics_module, "_pending_load_thread", None)
 
     counter = TokenCounter(strategy="tiktoken", model="gpt-4")
     assert counter.count("Hello world", language="en") == 5
 
+    release.set()
+    pending = metrics_module._pending_load_thread
+    if pending is not None:
+        pending.join(timeout=1.0)
+    metrics_module._pending_load_thread = None
+
 
 def test_tiktoken_fallback_loading_timeout_falls_back_to_heuristic(monkeypatch: pytest.MonkeyPatch) -> None:
     """Зависшая запасная загрузка cl100k_base также не блокирует count."""
+    release = threading.Event()
 
     def unknown_model(model: str) -> Any:
         raise KeyError(model)
 
     def slow_encoding(name: str) -> Any:
-        time.sleep(0.5)
+        release.wait(1.0)
         return object()
 
     fake_module = types.ModuleType("tiktoken")
@@ -824,9 +959,50 @@ def test_tiktoken_fallback_loading_timeout_falls_back_to_heuristic(monkeypatch: 
     fake_module.get_encoding = slow_encoding  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "tiktoken", fake_module)
     monkeypatch.setattr(metrics_module, "_TIKTOKEN_LOAD_TIMEOUT", 0.05)
+    monkeypatch.setattr(metrics_module, "_pending_load_thread", None)
 
     counter = TokenCounter(strategy="tiktoken", model="unknown-model")
     assert counter.count("Hello world", language="en") == 5
+
+    release.set()
+    pending = metrics_module._pending_load_thread
+    if pending is not None:
+        pending.join(timeout=1.0)
+    metrics_module._pending_load_thread = None
+
+
+def test_tiktoken_loader_does_not_spawn_new_thread_while_previous_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Пока предыдущая загрузка не завершилась, новые потоки не создаются."""
+    release = threading.Event()
+    calls = {"n": 0}
+
+    def slow(model: str) -> Any:
+        calls["n"] += 1
+        release.wait(1.0)
+        return object()
+
+    fake_module = types.ModuleType("tiktoken")
+    fake_module.encoding_for_model = slow  # type: ignore[attr-defined]
+    fake_module.get_encoding = slow  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "tiktoken", fake_module)
+    monkeypatch.setattr(metrics_module, "_TIKTOKEN_LOAD_TIMEOUT", 0.05)
+    monkeypatch.setattr(metrics_module, "_pending_load_thread", None)
+
+    first = TokenCounter(strategy="tiktoken", model="gpt-4")
+    assert first.count("Hello world", language="en") == 5
+    pending = metrics_module._pending_load_thread
+    assert pending is not None and pending.is_alive()
+
+    second = TokenCounter(strategy="tiktoken", model="gpt-4")
+    assert second.count("Hello world", language="en") == 5
+    assert calls["n"] == 1
+    assert metrics_module._pending_load_thread is pending
+
+    release.set()
+    pending.join(timeout=1.0)
+    metrics_module._pending_load_thread = None
 
 
 @pytest.mark.asyncio

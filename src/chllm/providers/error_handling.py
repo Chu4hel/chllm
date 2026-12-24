@@ -7,8 +7,12 @@ LiteLLM и др.) и сборку краткого фрагмента ответ
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import re
 from collections.abc import Mapping
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any, NoReturn
 
 from ..exceptions import (
@@ -63,6 +67,84 @@ def build_openai_raw_fragment(message: Any) -> str | None:
         return "; ".join(parts)[:500]
     fallback = str(message)
     return fallback[:300] if fallback else None
+
+
+def _extract_retry_after(response: Any) -> float | None:
+    """Извлекает задержку повтора из заголовка HTTP ``Retry-After``.
+
+    Поддерживает числовое значение в секундах и HTTP-дату.
+
+    Args:
+        response: Объект ответа httpx/openai (или None).
+
+    Returns:
+        Задержка в секундах или None, если заголовок отсутствует или некорректен.
+    """
+    if response is None:
+        return None
+    headers = getattr(response, "headers", None)
+    if not headers:
+        return None
+    raw: Any = None
+    try:
+        raw = headers.get("retry-after")
+    except (AttributeError, TypeError):
+        raw = None
+    if raw is None and isinstance(headers, Mapping):
+        for key, value in headers.items():
+            if str(key).lower() == "retry-after":
+                raw = value
+                break
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        delay = float(text)
+        return delay if delay >= 0 else None
+    except ValueError:
+        pass
+    try:
+        parsed = parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return max(0.0, (parsed - datetime.now(UTC)).total_seconds())
+
+
+def _structured_error_codes(exc: BaseException, response_text: str) -> set[str]:
+    """Собирает структурированные коды ошибки из тела и атрибутов исключения.
+
+    Args:
+        exc: Исключение клиента (openai, httpx и т.п.).
+        response_text: Текст тела HTTP-ответа.
+
+    Returns:
+        Множество кодов ``error.type``/``error.code`` в нижнем регистре.
+    """
+    codes: set[str] = set()
+
+    def _collect(payload: Any) -> None:
+        if not isinstance(payload, Mapping):
+            return
+        error = payload.get("error", payload)
+        if isinstance(error, Mapping):
+            for key in ("type", "code"):
+                value = error.get(key)
+                if isinstance(value, str) and value:
+                    codes.add(value.lower())
+
+    _collect(getattr(exc, "body", None))
+    if response_text:
+        with contextlib.suppress(TypeError, ValueError):
+            _collect(json.loads(response_text))
+    for attr in ("type", "code"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, str) and value:
+            codes.add(value.lower())
+    return codes
 
 
 def _is_timeout_error(exc: BaseException) -> bool:
@@ -126,7 +208,7 @@ def handle_openai_api_error(e: BaseException) -> NoReturn:
     visited: set[int] = {id(e)}
     current: BaseException = e
     while True:
-        candidate = current.__cause__ or current.__context__
+        candidate = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
         if candidate is None or id(candidate) in visited:
             break
         visited.add(id(candidate))
@@ -175,6 +257,7 @@ def handle_openai_api_error(e: BaseException) -> NoReturn:
     resp_lower = response_text.lower()
     body_text = resp_lower
     full_text = f"{combined_text} {resp_lower}"
+    structured_codes = _structured_error_codes(e, response_text)
 
     # 5.1 Геолокация
     if "user location is not supported" in full_text:
@@ -188,13 +271,15 @@ def handle_openai_api_error(e: BaseException) -> NoReturn:
     if status_code in (500, 502, 503, 504) or any(
         kw in full_text for kw in ["bad gateway", "gateway timeout", "service unavailable", "overloaded"]
     ):
-        retry_delay = 30.0
-        match = re.search(r'["\']?retryDelay["\']?:\s*["\']?(\d+(?:\.\d+)?)s?["\']?', full_text, re.IGNORECASE)
-        if match:
-            try:
-                retry_delay = float(match.group(1))
-            except ValueError:
-                retry_delay = 30.0
+        header_delay = _extract_retry_after(resp_obj)
+        retry_delay = header_delay if header_delay is not None else 30.0
+        if header_delay is None:
+            match = re.search(r'["\']?retryDelay["\']?:\s*["\']?(\d+(?:\.\d+)?)s?["\']?', full_text, re.IGNORECASE)
+            if match:
+                try:
+                    retry_delay = float(match.group(1))
+                except ValueError:
+                    retry_delay = 30.0
         raise ServiceUnavailableError(
             f"Сервер/шлюз временно недоступен ({status_code}): {response_text}. Повтор через {retry_delay}с.",
             retry_delay=retry_delay,
@@ -216,7 +301,8 @@ def handle_openai_api_error(e: BaseException) -> NoReturn:
         "quota exceeded",
         "free tier quota exhausted",
     )
-    is_daily_quota = (
+    structured_quota = bool(structured_codes & {"insufficient_quota", "quota_exceeded"})
+    is_daily_quota = structured_quota or (
         any(kw in full_text for kw in quota_keywords) and retry_delay_match is None and not is_explicit_rate_limit
     )
 
@@ -224,8 +310,9 @@ def handle_openai_api_error(e: BaseException) -> NoReturn:
         raise QuotaExceededError(f"Исчерпана суточная квота: {response_text}") from e
 
     if status_code == 429 or is_explicit_rate_limit:
-        retry_delay = 60.0
-        if retry_delay_match:
+        header_delay = _extract_retry_after(resp_obj)
+        retry_delay = header_delay if header_delay is not None else 60.0
+        if header_delay is None and retry_delay_match:
             try:
                 retry_delay = float(retry_delay_match.group(1))
             except ValueError:

@@ -17,10 +17,15 @@ logger = setup_logger("chllm.metrics")
 # Предел ожидания сетевой загрузки кодировки tiktoken (в tiktoken 0.7.0
 # requests.get вызывается без timeout, поэтому зависание контролируем сами).
 _TIKTOKEN_LOAD_TIMEOUT = 10.0
+_loader_lock = threading.Lock()
+_pending_load_thread: threading.Thread | None = None
 
 
 def _load_with_timeout(factory: Callable[[], Any], timeout: float) -> Any:
     """Выполняет загрузку в отдельном потоке с ограничением времени ожидания.
+
+    Одновременно допускается только одна фоновая загрузка: пока предыдущая
+    не завершилась (например, зависла в сети), новые потоки не создаются.
 
     Args:
         factory: Функция загрузки без аргументов.
@@ -30,8 +35,10 @@ def _load_with_timeout(factory: Callable[[], Any], timeout: float) -> Any:
         Результат функции загрузки.
 
     Raises:
-        TimeoutError: Если загрузка не завершилась за отведённое время.
+        TimeoutError: Если загрузка не завершилась за отведённое время
+            или прошлая загрузка всё ещё выполняется.
     """
+    global _pending_load_thread
     outcome: dict[str, Any] = {}
 
     def _target() -> None:
@@ -40,11 +47,20 @@ def _load_with_timeout(factory: Callable[[], Any], timeout: float) -> Any:
         except BaseException as exc:  # пробрасываем исходное исключение загрузки
             outcome["error"] = exc
 
-    thread = threading.Thread(target=_target, name="chllm-tiktoken-loader", daemon=True)
-    thread.start()
+    with _loader_lock:
+        if _pending_load_thread is not None and _pending_load_thread.is_alive():
+            raise TimeoutError("Предыдущая загрузка кодировки ещё не завершилась.")
+        thread = threading.Thread(target=_target, name="chllm-tiktoken-loader", daemon=True)
+        _pending_load_thread = thread
+        thread.start()
+
     thread.join(timeout)
     if thread.is_alive():
         raise TimeoutError(f"Загрузка кодировки tiktoken превысила лимит {timeout:.1f}с.")
+
+    with _loader_lock:
+        if _pending_load_thread is thread:
+            _pending_load_thread = None
     if "error" in outcome:
         raise outcome["error"]
     return outcome.get("value")

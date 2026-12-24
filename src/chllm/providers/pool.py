@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from enum import StrEnum
 from typing import Any
 
@@ -19,8 +19,34 @@ from ..exceptions import (
     RateLimitError,
     UnsupportedCapabilityError,
 )
-from ..multimodal import ImageInput, MultimodalRequest, normalize_images
+from ..multimodal import ImageInput, MultimodalRequest, messages_contain_images, normalize_images
 from ..orchestrator import LLMProvider
+
+
+def _data_contains_images(data: object) -> bool:
+    """Проверяет, содержит ли запрос изображения.
+
+    Учитывает отложенный ``MultimodalRequest``, список сообщений Chat API,
+    словарь с ``messages`` и одиночное сообщение.
+
+    Args:
+        data: Данные запроса.
+
+    Returns:
+        True, если в запросе есть изображения.
+    """
+    if isinstance(data, MultimodalRequest):
+        return True
+    if isinstance(data, Mapping):
+        messages = data.get("messages")
+        if isinstance(messages, list):
+            return messages_contain_images(messages)
+        if "content" in data:
+            return messages_contain_images([data])
+        return False
+    if isinstance(data, list) and data and all(isinstance(item, Mapping) for item in data):
+        return messages_contain_images(data)
+    return False
 
 
 class KeyStatus(StrEnum):
@@ -348,7 +374,8 @@ class KeyPoolProvider:
     async def execute(self, data: object) -> object:
         """Выполняет запрос с автоматической прозрачной ротацией ключей при сбоях.
 
-        Для мультимодального запроса провайдеры без поддержки vision пропускаются:
+        Для мультимодального запроса (``MultimodalRequest`` или готовые сообщения
+        с изображениями) провайдеры без поддержки vision пропускаются:
         выбирается следующий доступный провайдер пула.
 
         Args:
@@ -363,7 +390,7 @@ class KeyPoolProvider:
         """
         attempted_keys: set[str] = set()
         last_error: Exception | None = None
-        multimodal = isinstance(data, MultimodalRequest)
+        contains_images = _data_contains_images(data)
         saw_unsupported = False
 
         while len(attempted_keys) < len(self._keys):
@@ -380,7 +407,7 @@ class KeyPoolProvider:
 
             attempted_keys.add(key_item.key)
 
-            if multimodal and not self._supports_multimodal(provider):
+            if contains_images and not self._supports_multimodal(provider):
                 saw_unsupported = True
                 self.logger.info(
                     "Провайдер %s не поддерживает vision/изображения; пропуск для мультимодального запроса.",
@@ -427,7 +454,7 @@ class KeyPoolProvider:
                 )
 
             except UnsupportedCapabilityError as err:
-                if not multimodal:
+                if not contains_images:
                     raise
                 saw_unsupported = True
                 self.logger.info(

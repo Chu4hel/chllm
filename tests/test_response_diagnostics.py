@@ -99,3 +99,29 @@ async def test_structured_preserves_provider_error_diagnostics():
     assert "SAFETY" in message or "ContentBlockedError" in message, (
         f"Диагностика ошибки провайдера потеряна: {message!r}"
     )
+
+
+@pytest.mark.asyncio
+async def test_structured_empty_response_error_from_provider_preserves_diagnostics():
+    """EmptyResponseError провайдера преобразуется в ParsingError с сохранением диагностики и __cause__."""
+    original = EmptyResponseError(
+        "Ответ пуст",
+        finish_reason="length",
+        content_length=7,
+        raw_fragment="reasoning_content=...",
+        provider="openai",
+    )
+    mock_provider = MagicMock()
+    mock_provider.pack_single_prompt = lambda p: p
+    mock_provider.execute = AsyncMock(side_effect=original)
+    orchestrator = Orchestrator(mock_provider)
+
+    with pytest.raises(ParsingError) as exc_info:
+        await orchestrator.execute_structured("Верни вердикт", Verdict, max_correction_retries=2)
+
+    error = exc_info.value
+    message = str(error)
+    assert "length" in message
+    assert "7" in message
+    assert error.__cause__ is original
+    mock_provider.execute.assert_awaited_once()

@@ -6,6 +6,7 @@ import base64
 import stat
 import sys
 import threading
+import time
 import types
 from collections.abc import Sequence
 from typing import Any
@@ -20,6 +21,7 @@ from chllm.exceptions import (
     AuthenticationError,
     CHLLMError,
     ContentBlockedError,
+    EmptyResponseError,
     InvalidRequestError,
     NoActiveKeysError,
     ProxyConnectionError,
@@ -29,14 +31,20 @@ from chllm.exceptions import (
     UnsupportedCapabilityError,
 )
 from chllm.metrics import TokenCounter
-from chllm.multimodal import MultimodalRequest, NormalizedImage, normalize_image, normalize_images
+from chllm.multimodal import (
+    MultimodalRequest,
+    NormalizedImage,
+    build_gemini_contents_from_messages,
+    normalize_image,
+    normalize_images,
+)
 from chllm.orchestrator import Orchestrator
 from chllm.providers.callable import GenericCallableProvider
 from chllm.providers.error_handling import handle_openai_api_error
 from chllm.providers.google_capabilities import model_supports_vision
 from chllm.providers.google_genai import GoogleGenAIProvider
 from chllm.providers.openai import OpenAICompatibleProvider
-from chllm.providers.pool import KeyPoolProvider, KeyStatus, RotationStrategy
+from chllm.providers.pool import KeyItem, KeyPoolProvider, KeyStatus, RotationStrategy
 from chllm.providers.router import OpenAIRouterProvider
 from chllm.summarizer import HierarchicalProcessor, MapReduceConfig
 
@@ -1482,3 +1490,146 @@ async def test_pool_batch_support_updates_after_nested_pool_failure() -> None:
         await outer.execute(["a", "b"])
     assert inner.supports_batch_lists is True
     assert outer.supports_batch_lists is True
+
+
+# ---------------------------------------------------------------------------
+# Замечания ревью после правок раунда 7
+# ---------------------------------------------------------------------------
+
+
+def test_tiktoken_encoding_initial_load_is_thread_safe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Второй поток того же TokenCounter ждёт загрузку и получает точный результат."""
+    started = threading.Event()
+    release = threading.Event()
+    calls = {"n": 0}
+
+    class _Encoding:
+        def encode(self, text: str, disallowed_special: object = ()) -> list[int]:
+            return [1, 2]
+
+    def encoding_for_model(model: str) -> _Encoding:
+        calls["n"] += 1
+        started.set()
+        release.wait(1.0)
+        return _Encoding()
+
+    fake_module = types.ModuleType("tiktoken")
+    fake_module.encoding_for_model = encoding_for_model  # type: ignore[attr-defined]
+    fake_module.get_encoding = lambda name: _Encoding()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "tiktoken", fake_module)
+    monkeypatch.setattr(metrics_module, "_pending_load_thread", None)
+
+    counter = TokenCounter(strategy="tiktoken", model="gpt-4")
+    results: list[int] = []
+
+    def worker() -> None:
+        results.append(counter.count("Hello world"))
+
+    first = threading.Thread(target=worker)
+    first.start()
+    assert started.wait(1.0)
+
+    second = threading.Thread(target=worker)
+    second.start()
+    time.sleep(0.05)
+    release.set()
+    first.join(timeout=2.0)
+    second.join(timeout=2.0)
+
+    assert calls["n"] == 1
+    assert results == [2, 2]
+    metrics_module._pending_load_thread = None
+
+
+@pytest.mark.asyncio
+async def test_google_rejects_local_path_and_https_in_image_url(tmp_path) -> None:
+    """image_url в сообщениях Gemini принимает только data URL, не читая локальные файлы."""
+    pytest.importorskip("google.genai.types")
+    image_path = tmp_path / "secret.png"
+    image_path.write_bytes(b"\x89PNG\r\n\x1a\nsecret")
+
+    local_messages = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": str(image_path)}}]}]
+    with pytest.raises(InvalidRequestError):
+        build_gemini_contents_from_messages(local_messages)
+
+    https_messages = [
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}
+    ]
+    with pytest.raises(InvalidRequestError) as exc_info:
+        build_gemini_contents_from_messages(https_messages)
+    assert "URL" in str(exc_info.value)
+
+    raw = b"\x89PNG\r\n\x1a\nfake"
+    data_url = "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+    data_messages = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": data_url}}]}]
+    assert build_gemini_contents_from_messages(data_messages)
+
+
+def test_403_api_key_blocked_maps_to_authentication_error() -> None:
+    """403 с кодом api_key_blocked относится к ошибкам авторизации, а не модерации."""
+    body = '{"error": {"code": "api_key_blocked", "message": "API key blocked"}}'
+    err = _status_exception(403, body, {})
+    with pytest.raises(AuthenticationError):
+        handle_openai_api_error(err)
+
+
+def test_400_api_key_blocked_is_not_content_blocked() -> None:
+    """api_key_blocked при другом статусе не превращается в ContentBlockedError."""
+    body = '{"error": {"code": "api_key_blocked", "message": "API key blocked"}}'
+    err = _status_exception(400, body, {})
+    with pytest.raises(CHLLMError) as exc_info:
+        handle_openai_api_error(err)
+    assert not isinstance(exc_info.value, ContentBlockedError)
+
+
+@pytest.mark.asyncio
+async def test_openai_empty_choices_preserves_response_fragment() -> None:
+    """Ответ без choices сохраняет ограниченный диагностический фрагмент."""
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.choices = []
+    mock_response.model_dump.return_value = {"id": "resp_123", "error": {"message": "quota"}}
+    mock_client.chat.completions.create = AsyncMock(return_value=mock_response)
+    provider = OpenAICompatibleProvider(client=mock_client, model="test-model")
+
+    with pytest.raises(EmptyResponseError) as exc_info:
+        await provider.execute("Привет")
+
+    fragment = exc_info.value.raw_fragment
+    assert fragment is not None
+    assert "resp_123" in fragment
+
+
+@pytest.mark.asyncio
+async def test_openai_none_response_has_no_fragment() -> None:
+    """Для response=None диагностический фрагмент остаётся None."""
+    mock_client = MagicMock()
+    mock_client.chat.completions.create = AsyncMock(return_value=None)
+    provider = OpenAICompatibleProvider(client=mock_client, model="test-model")
+
+    with pytest.raises(EmptyResponseError) as exc_info:
+        await provider.execute("Привет")
+
+    assert exc_info.value.raw_fragment is None
+
+
+def test_mark_success_does_not_reactivate_cooldown_or_banned_key() -> None:
+    """Успех старого запроса не снимает COOLDOWN/BANNED с ключа."""
+    item = KeyItem(key="k")
+    item.mark_rate_limited(60.0)
+    item.mark_success()
+    assert item.status == KeyStatus.COOLDOWN
+    assert item.failure_count == 1
+
+    banned = KeyItem(key="b")
+    banned.mark_banned("invalid")
+    banned.mark_success()
+    assert banned.status == KeyStatus.BANNED
+
+    active = KeyItem(key="a")
+    active.failure_count = 2
+    active.status_message = "old"
+    active.mark_success()
+    assert active.status == KeyStatus.ACTIVE
+    assert active.failure_count == 0
+    assert active.status_message == ""

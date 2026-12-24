@@ -5,6 +5,7 @@
 
 from .agentic import AgenticError, SessionNotFoundError, SessionTimeoutError
 from .base import CHLLMError
+from .capabilities import UnsupportedCapabilityError
 from .parsing import InvalidRequestError, ParsingError
 from .pool import NoActiveKeysError
 from .provider import (
@@ -43,4 +44,5 @@ __all__ = [
     "SkillError",
     "SkillNotFoundError",
     "SkillValidationError",
+    "UnsupportedCapabilityError",
 ]

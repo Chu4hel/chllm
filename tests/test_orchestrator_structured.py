@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -10,6 +11,27 @@ from chllm.orchestrator import Orchestrator
 class Product(BaseModel):
     title: str
     price: float
+
+
+class MultimodalStubProvider:
+    """Заглушка провайдера с поддержкой мультимодальной упаковки."""
+
+    def __init__(self) -> None:
+        self.received_images: list[list[str]] = []
+
+    async def execute(self, data: object) -> str:
+        assert isinstance(data, dict)
+        images = data.get("images")
+        self.received_images.append(list(images) if isinstance(images, list) else [])
+        if len(self.received_images) == 1:
+            return '{"items": [{"title": "Broken"'
+        return '{"items": [{"title": "Pen", "price": 1.5}]}'
+
+    def pack_single_prompt(self, prompt: str) -> dict[str, object]:
+        return {"prompt": prompt}
+
+    def pack_multimodal_prompt(self, prompt: str, images: Sequence[str]) -> dict[str, object]:
+        return {"prompt": prompt, "images": list(images)}
 
 
 @pytest.mark.asyncio
@@ -103,3 +125,15 @@ async def test_execute_structured_empty_response_fails_without_retries():
         await orchestrator.execute_structured("Prompt", Product, max_correction_retries=2)
 
     assert mock_provider.execute.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_execute_structured_passes_images_to_every_attempt():
+    """Изображения передаются во все попытки self-correction."""
+    provider = MultimodalStubProvider()
+    orchestrator = Orchestrator(provider)
+
+    products = await orchestrator.execute_structured("Prompt", Product, images=["img1"], max_correction_retries=1)
+
+    assert len(products) == 1
+    assert provider.received_images == [["img1"], ["img1"]]

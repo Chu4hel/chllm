@@ -10,6 +10,7 @@ import asyncio
 import re
 import urllib.parse
 import uuid
+from collections.abc import Sequence
 from typing import Any, NoReturn
 
 from .._logging import setup_logger
@@ -25,6 +26,7 @@ from ..exceptions import (
     ServiceUnavailableError,
 )
 from ..metrics import UsageMetrics
+from ..multimodal import ImageInput, build_openai_multimodal_messages
 from ..utils import mask_proxy_url
 
 
@@ -80,6 +82,7 @@ class OpenAIRouterProvider:
         extra_headers: dict[str, str] | None = None,
         extra_payload: dict[str, Any] | None = None,
         logger: Any | None = None,
+        supports_vision: bool | None = None,
     ) -> None:
         """Инициализирует OpenAIRouterProvider.
 
@@ -99,6 +102,7 @@ class OpenAIRouterProvider:
             extra_headers: Дополнительные HTTP-заголовки.
             extra_payload: Дополнительные поля тела запроса.
             logger: Пользовательский логгер.
+            supports_vision: Явный признак поддержки изображений (None — не задан).
         """
         self.base_url = base_url.strip().rstrip("/")
         self.model = model
@@ -114,6 +118,7 @@ class OpenAIRouterProvider:
         self.extra_payload = extra_payload or {}
         self.logger = logger or setup_logger("chllm.providers.router")
         self.last_usage: UsageMetrics | None = None
+        self.supports_vision = supports_vision
 
         if is_blg is not None:
             self.is_blg = is_blg
@@ -381,10 +386,12 @@ class OpenAIRouterProvider:
 
     async def generate(
         self,
-        prompt: str,
+        prompt: str = "",
         system_instruction: str | None = None,
         thinking_level: str | None = None,
         thinking_budget: int | None = None,
+        *,
+        messages: list[dict[str, Any]] | None = None,
     ) -> str:
         """Выполняет запрос генерации текста через OpenAI-совместимый эндпоинт роутера.
 
@@ -393,14 +400,16 @@ class OpenAIRouterProvider:
             system_instruction: Опциональная системная инструкция.
             thinking_level: Уровень размышлений (например, 'medium', 'low', 'off').
             thinking_budget: Бюджет токенов на размышления.
+            messages: Готовый список сообщений Chat API (альтернатива prompt).
 
         Returns:
             Строковый ответ модели.
         """
-        messages: list[dict[str, str]] = []
-        if system_instruction:
-            messages.append({"role": "system", "content": system_instruction})
-        messages.append({"role": "user", "content": prompt})
+        if messages is None:
+            messages = []
+            if system_instruction:
+                messages.append({"role": "system", "content": system_instruction})
+            messages.append({"role": "user", "content": prompt})
 
         session_id = self._create_request_session_id()
 
@@ -508,10 +517,21 @@ class OpenAIRouterProvider:
         if isinstance(data, str):
             return await self.generate(data)
         if isinstance(data, list):
+            if data and all(isinstance(item, dict) for item in data):
+                return await self.generate(messages=data)
             prompt = "\n".join(str(item) for item in data)
             return await self.generate(prompt)
         if isinstance(data, dict):
-            prompt = str(data.get("prompt") or data.get("content") or data.get("messages") or data)
+            if isinstance(data.get("messages"), list):
+                sys_prompt = data.get("system_instruction") or data.get("system_prompt")
+                prepared_messages: list[dict[str, Any]] = (
+                    [{"role": "system", "content": str(sys_prompt)}] if sys_prompt else []
+                )
+                prepared_messages.extend(data["messages"])
+                return await self.generate(messages=prepared_messages)
+            if "role" in data and "content" in data:
+                return await self.generate(messages=[data])
+            prompt = str(data.get("prompt") or data.get("content") or data)
             sys_prompt = data.get("system_instruction") or data.get("system_prompt")
             return await self.generate(prompt, system_instruction=str(sys_prompt) if sys_prompt else None)
         return await self.generate(str(data))
@@ -526,6 +546,18 @@ class OpenAIRouterProvider:
             Строка промпта.
         """
         return prompt
+
+    def pack_multimodal_prompt(self, prompt: str, images: Sequence[ImageInput]) -> object:
+        """Упаковывает промпт и изображения в сообщения Chat API.
+
+        Args:
+            prompt: Текст промпта.
+            images: Последовательность изображений.
+
+        Returns:
+            Список сообщений с content-блоками text и image_url.
+        """
+        return build_openai_multimodal_messages(prompt, images)
 
     async def check_connection(self) -> tuple[bool, str]:
         """Проверяет доступность эндпоинта роутера или моделей.

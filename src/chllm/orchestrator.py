@@ -25,7 +25,9 @@ from .exceptions import (
     ProxyConnectionError,
     RateLimitError,
     ServiceUnavailableError,
+    UnsupportedCapabilityError,
 )
+from .multimodal import ImageInput
 from .utils import split_batch
 
 T = TypeVar("T")
@@ -117,6 +119,21 @@ class LLMProvider(Protocol):
         """
 
 
+class MultimodalLLMProvider(LLMProvider, Protocol):
+    """Интерфейс для провайдеров LLM с поддержкой мультимодального ввода."""
+
+    def pack_multimodal_prompt(self, prompt: str, images: Sequence[ImageInput]) -> object:
+        """Упаковывает текст и изображения в формат запроса провайдера.
+
+        Args:
+            prompt: Текст промпта.
+            images: Изображения для запроса.
+
+        Returns:
+            Упакованный объект запроса для провайдера.
+        """
+
+
 @dataclass
 class RetryStrategy:
     """Конфигурация стратегии повторных попыток."""
@@ -161,26 +178,42 @@ class Orchestrator:
         """
         return await self._execute_with_retries(data)
 
-    async def execute_single(self, prompt: str) -> str:
+    async def execute_single(
+        self,
+        prompt: str,
+        *,
+        images: Sequence[ImageInput] | None = None,
+    ) -> str:
         """Выполняет одиночный запрос к ИИ и возвращает строковый ответ.
 
         Библиотека не знает о структуре данных приложения, поэтому делегирует
-        упаковку промпта провайдеру через pack_single_prompt.
+        упаковку промпта провайдеру через pack_single_prompt или
+        pack_multimodal_prompt при наличии изображений.
 
         Args:
             prompt: Текст промпта для отправки в модель.
+            images: Последовательность изображений (bytes, путь, data URL или base64).
 
         Returns:
             Текстовый ответ модели.
 
         Raises:
+            UnsupportedCapabilityError: Если провайдер не поддерживает изображения.
             CHLLMError: Ошибки вызова провайдера пробрасываются без подавления.
         """
         if not prompt:
             return ""
 
-        # Провайдер сам знает, как превратить строку в нужный ему объект
-        request_data = self._provider.pack_single_prompt(prompt)
+        if images:
+            packer = getattr(type(self._provider), "pack_multimodal_prompt", None)
+            if not callable(packer) or getattr(self._provider, "supports_vision", None) is False:
+                raise UnsupportedCapabilityError(
+                    f"Провайдер '{type(self._provider).__name__}' не поддерживает vision/изображения"
+                )
+            request_data = packer(self._provider, prompt, images)
+        else:
+            # Провайдер сам знает, как превратить строку в нужный ему объект
+            request_data = self._provider.pack_single_prompt(prompt)
 
         result = await self.execute(request_data)
         return _extract_text_from_result(result)
@@ -194,6 +227,7 @@ class Orchestrator:
         container_key: str | None = None,
         container_keys: str | Sequence[str] | None = None,
         field_aliases: Mapping[str, str] | None = None,
+        images: Sequence[ImageInput] | None = None,
     ) -> list[T]:
         """Выполняет структурированный запрос с автоматическим циклом самоисправления (Self-Correction).
 
@@ -207,12 +241,14 @@ class Orchestrator:
             container_key: Имя целевого контейнера (если есть).
             container_keys: Список допустимых ключей контейнера.
             field_aliases: Маппинг алиасов полей.
+            images: Последовательность изображений (bytes, путь, data URL или base64).
 
         Returns:
             Список валидированных объектов целевой модели.
 
         Raises:
             ParsingError: Если после всех попыток коррекции не удалось получить валидные данные.
+            UnsupportedCapabilityError: Если провайдер не поддерживает изображения.
             CHLLMError: Ошибки вызова провайдера пробрасываются без self-correction.
         """
         from .parser import RobustLLMParser
@@ -223,7 +259,7 @@ class Orchestrator:
 
         for correction_attempt in range(max_correction_retries + 1):
             try:
-                response_text = await self.execute_single(current_prompt)
+                response_text = await self.execute_single(current_prompt, images=images)
             except EmptyResponseError as exc:
                 raise ParsingError(
                     f"Ответ модели пуст (finish_reason={exc.finish_reason}, длина контента={exc.content_length}). {exc}"

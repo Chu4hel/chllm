@@ -1,6 +1,11 @@
 """Провайдер для OpenAI-совместимых API."""
 
+from __future__ import annotations
+
+from collections.abc import Sequence
 from typing import Any
+
+from ..multimodal import ImageInput, build_openai_multimodal_messages
 
 
 class OpenAICompatibleProvider:
@@ -16,6 +21,7 @@ class OpenAICompatibleProvider:
         model: str,
         temperature: float = 0.0,
         extra_kwargs: dict[str, Any] | None = None,
+        supports_vision: bool | None = None,
     ) -> None:
         """Инициализирует провайдер.
 
@@ -24,11 +30,13 @@ class OpenAICompatibleProvider:
             model: Имя модели (например, 'gpt-4o-mini', 'deepseek-chat').
             temperature: Температура генерации.
             extra_kwargs: Дополнительные аргументы для client.chat.completions.create.
+            supports_vision: Явный признак поддержки изображений (None — не задан).
         """
         self.client = client
         self.model = model
         self.temperature = temperature
         self.extra_kwargs = extra_kwargs or {}
+        self.supports_vision = supports_vision
 
     async def execute(self, data: object) -> str:
         """Выполняет запрос к OpenAI-совместимому API.
@@ -39,11 +47,11 @@ class OpenAICompatibleProvider:
         Returns:
             Текстовое содержимое первого ответа модели.
         """
-        messages: list[dict[str, str]]
+        messages: list[dict[str, Any]]
         if isinstance(data, str):
             messages = [{"role": "user", "content": data}]
         elif isinstance(data, list):
-            messages = data  # type: ignore[assignment]
+            messages = data
         elif isinstance(data, dict) and "messages" in data:
             messages = data["messages"]
         else:
@@ -73,3 +81,15 @@ class OpenAICompatibleProvider:
             Список со структурой сообщений для OpenAI Chat API.
         """
         return [{"role": "user", "content": prompt}]
+
+    def pack_multimodal_prompt(self, prompt: str, images: Sequence[ImageInput]) -> object:
+        """Упаковывает промпт и изображения в сообщения OpenAI Chat API.
+
+        Args:
+            prompt: Текст промпта.
+            images: Последовательность изображений.
+
+        Returns:
+            Список сообщений с content-блоками text и image_url.
+        """
+        return build_openai_multimodal_messages(prompt, images)

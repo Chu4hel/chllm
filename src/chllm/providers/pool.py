@@ -17,7 +17,9 @@ from ..exceptions import (
     ProxyConnectionError,
     QuotaExceededError,
     RateLimitError,
+    UnsupportedCapabilityError,
 )
+from ..multimodal import ImageInput
 from ..orchestrator import LLMProvider
 
 
@@ -359,6 +361,33 @@ class KeyPoolProvider:
                 prov = self._get_provider_for_key(item.key)
                 return prov.pack_single_prompt(prompt)
         return prompt
+
+    def pack_multimodal_prompt(self, prompt: str, images: Sequence[ImageInput]) -> object:
+        """Делегирует упаковку мультимодального промпта первому доступному провайдеру.
+
+        Args:
+            prompt: Текст промпта.
+            images: Изображения для запроса.
+
+        Returns:
+            Упакованный мультимодальный запрос.
+
+        Raises:
+            UnsupportedCapabilityError: Если внутренний провайдер не поддерживает изображения.
+        """
+        for item in self._keys:
+            provider: Any | None = self._provider_map.get(item.key)
+            if provider is None and self._provider_factory is not None:
+                provider = self._get_provider_for_key(item.key)
+            if provider is None:
+                continue
+            packer = getattr(type(provider), "pack_multimodal_prompt", None)
+            if callable(packer):
+                return provider.pack_multimodal_prompt(prompt, images)
+            raise UnsupportedCapabilityError(
+                f"Провайдер '{type(provider).__name__}' не поддерживает vision/изображения"
+            )
+        raise UnsupportedCapabilityError("Пул не содержит провайдеров с поддержкой vision/изображений")
 
     def get_status_summary(self) -> dict[str, Any]:
         """Возвращает сводку по состоянию всех ключей в пуле.

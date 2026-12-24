@@ -9,6 +9,7 @@ from .google_genai import (
     GeminiThinkingConfig,
     GoogleGenAIProvider,
     model_supports_thinking,
+    model_supports_vision,
 )
 from .openai import OpenAICompatibleProvider
 from .pool import KeyItem, KeyPoolProvider, KeyStatus, RotationStrategy
@@ -25,4 +26,5 @@ __all__ = [
     "OpenAIRouterProvider",
     "RotationStrategy",
     "model_supports_thinking",
+    "model_supports_vision",
 ]

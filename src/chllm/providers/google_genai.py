@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Sequence
 from typing import Any, NoReturn
 
 from pydantic import BaseModel, Field
@@ -20,6 +21,7 @@ from ..exceptions import (
     RateLimitError,
     ServiceUnavailableError,
 )
+from ..multimodal import ImageInput, build_gemini_content, build_gemini_contents_from_messages, coerce_gemini_contents
 
 
 def _get_gemini_finish_reason(response: Any) -> str | None:
@@ -103,6 +105,24 @@ def model_supports_thinking(model_name: str) -> bool:
     return "thinking" in name or "2.5" in name or "3." in name or "gemini-3" in name
 
 
+def model_supports_vision(model_name: str) -> bool:
+    """Проверяет, относится ли модель Gemini к семействам с поддержкой изображений.
+
+    Args:
+        model_name: Имя модели Gemini.
+
+    Returns:
+        True для известных мультимодальных семейств Gemini, иначе False.
+    """
+    if not model_name:
+        return False
+    name = model_name.lower()
+    excluded = ("embedding", "aqa", "imagen", "veo", "lyria")
+    if any(token in name for token in excluded):
+        return False
+    return name.startswith(("gemini-1.5", "gemini-2", "gemini-3", "gemini-exp"))
+
+
 class GeminiThinkingConfig(BaseModel):
     """Конфигурация параметров размышлений (thinking) модели Gemini."""
 
@@ -139,6 +159,7 @@ class GoogleGenAIProvider:
         tokens_per_second: float = 18.0,
         logger: Any | None = None,
         api_version: str | None = "v1beta",
+        supports_vision: bool | None = None,
     ) -> None:
         """Инициализирует GoogleGenAIProvider.
 
@@ -158,6 +179,8 @@ class GoogleGenAIProvider:
             logger: Пользовательский логгер.
             api_version: Версия Gemini API (по умолчанию 'v1beta' для совместимости
                 с google-genai 2.x; None — версия по умолчанию SDK, в 3.x это 'v1').
+            supports_vision: Явный признак поддержки изображений; None — определить
+                по имени модели через model_supports_vision.
         """
         self.model = model
         self.api_key = api_key
@@ -172,6 +195,7 @@ class GoogleGenAIProvider:
         self.tokens_per_second = tokens_per_second
         self.logger = logger or setup_logger("chllm.providers.google_genai")
         self.api_version = api_version
+        self.supports_vision = model_supports_vision(model) if supports_vision is None else supports_vision
 
         if client is not None:
             self._client = client
@@ -474,11 +498,13 @@ class GoogleGenAIProvider:
 
     async def generate(
         self,
-        prompt: str,
+        prompt: str = "",
         system_instruction: str | None = None,
         thinking_level: str | None = None,
         thinking_budget: int | None = None,
         expected_output_tokens: int | None = None,
+        *,
+        contents: Any | None = None,
     ) -> str:
         """Выполняет запрос к Gemini API с динамическим таймаутом и fallback для thinking.
 
@@ -488,6 +514,7 @@ class GoogleGenAIProvider:
             thinking_level: Уровень размышлений (LOW, MEDIUM, HIGH, MINIMAL).
             thinking_budget: Бюджет токенов на размышления (0 для отключения).
             expected_output_tokens: Ожидаемый объем ответа для расчета таймаута.
+            contents: Готовый объект contents (Content или список Part) для мультимодального запроса.
 
         Returns:
             Сгенерированный текст ответа модели.
@@ -521,7 +548,7 @@ class GoogleGenAIProvider:
                 response = await asyncio.wait_for(
                     self._client.aio.models.generate_content(
                         model=self.model,
-                        contents=prompt,
+                        contents=contents if contents is not None else prompt,
                         config=config,
                     ),
                     timeout=dynamic_timeout,
@@ -541,7 +568,7 @@ class GoogleGenAIProvider:
                     response = await asyncio.wait_for(
                         self._client.aio.models.generate_content(
                             model=self.model,
-                            contents=prompt,
+                            contents=contents if contents is not None else prompt,
                             config=fallback_config,
                         ),
                         timeout=dynamic_timeout,
@@ -586,22 +613,34 @@ class GoogleGenAIProvider:
         """Выполняет запрос к LLM в рамках протокола LLMProvider.
 
         Args:
-            data: Данные запроса (строка, список или словарь).
+            data: Строка, список сообщений, словарь или structured-контент Gemini.
 
         Returns:
             Строковый ответ модели.
         """
-        prompt: str
         if isinstance(data, str):
-            prompt = data
-        elif isinstance(data, list):
-            prompt = "\n".join(str(item) for item in data)
-        elif isinstance(data, dict):
-            prompt = str(data.get("prompt") or data.get("content") or data.get("messages") or data)
-        else:
-            prompt = str(data)
-
-        return await self.generate(prompt)
+            return await self.generate(data)
+        if isinstance(data, list):
+            if data and all(isinstance(item, str) for item in data):
+                return await self.generate("\n".join(data))
+            if data and all(isinstance(item, dict) and "role" in item for item in data):
+                return await self.generate(contents=build_gemini_contents_from_messages(data))
+            coerced_list = coerce_gemini_contents(data)
+            if coerced_list is not None:
+                return await self.generate(contents=coerced_list)
+            return await self.generate("\n".join(str(item) for item in data))
+        if isinstance(data, dict):
+            if isinstance(data.get("messages"), list):
+                return await self.generate(contents=build_gemini_contents_from_messages(data["messages"]))
+            if "role" in data and "content" in data:
+                return await self.generate(contents=build_gemini_contents_from_messages([data]))
+            prompt = str(data.get("prompt") or data.get("content") or data)
+            sys_prompt = data.get("system_instruction") or data.get("system_prompt")
+            return await self.generate(prompt, system_instruction=str(sys_prompt) if sys_prompt else None)
+        coerced = coerce_gemini_contents(data)
+        if coerced is not None:
+            return await self.generate(contents=coerced)
+        return await self.generate(str(data))
 
     def pack_single_prompt(self, prompt: str) -> str:
         """Упаковывает строку промпта в формат запроса Gemini.
@@ -613,6 +652,18 @@ class GoogleGenAIProvider:
             Строка промпта.
         """
         return prompt
+
+    def pack_multimodal_prompt(self, prompt: str, images: Sequence[ImageInput]) -> Any:
+        """Упаковывает промпт и изображения в Content Gemini.
+
+        Args:
+            prompt: Текст промпта.
+            images: Последовательность изображений.
+
+        Returns:
+            Объект types.Content с ролью user и частями Part.
+        """
+        return build_gemini_content(prompt, images)
 
     async def check_connection(self) -> tuple[bool, str]:
         """Проверяет соединение с API и валидность ключа/модели.

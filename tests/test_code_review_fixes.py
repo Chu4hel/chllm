@@ -7,6 +7,7 @@ import stat
 import sys
 import types
 from collections.abc import Sequence
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -33,7 +34,7 @@ def test_atomic_write_uses_short_temp_prefix(tmp_path, monkeypatch: pytest.Monke
     captured: dict[str, object] = {}
     real_mkstemp = fs_module.tempfile.mkstemp
 
-    def spy(*args: object, **kwargs: object) -> tuple[int, str]:
+    def spy(*args: Any, **kwargs: Any) -> tuple[int, str]:
         captured.update(kwargs)
         return real_mkstemp(*args, **kwargs)
 

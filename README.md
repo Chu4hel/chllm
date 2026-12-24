@@ -88,6 +88,16 @@ uv add "chllm[all]"
 - `TokenCounter`: поддержка эвристического расчета для русского и английского языков, а также токенизатора `tiktoken` (если установлен extra `tokens`; при его отсутствии используется эвристика).
 - `estimate_completion_tokens`: прогнозирование объема ответа с учетом коэффициента языкового расширения и оверхеда схемы.
 
+```python
+from chllm.metrics import TokenCounter
+
+# strategy="heuristic" используется по умолчанию; для точного подсчёта tiktoken
+# установите extra и включите стратегию явно:
+#   pip install "chllm[tokens]"
+counter = TokenCounter(strategy="tiktoken", model="gpt-4")
+tokens = counter.count("Привет, мир!")
+```
+
 ---
 
 ## 📖 Быстрый старт

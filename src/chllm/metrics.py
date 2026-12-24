@@ -4,6 +4,8 @@
 
 import json
 import math
+import threading
+from collections.abc import Callable
 from typing import Any
 
 from pydantic import BaseModel, Field, computed_field
@@ -11,6 +13,41 @@ from pydantic import BaseModel, Field, computed_field
 from ._logging import setup_logger
 
 logger = setup_logger("chllm.metrics")
+
+# Предел ожидания сетевой загрузки кодировки tiktoken (в tiktoken 0.7.0
+# requests.get вызывается без timeout, поэтому зависание контролируем сами).
+_TIKTOKEN_LOAD_TIMEOUT = 10.0
+
+
+def _load_with_timeout(factory: Callable[[], Any], timeout: float) -> Any:
+    """Выполняет загрузку в отдельном потоке с ограничением времени ожидания.
+
+    Args:
+        factory: Функция загрузки без аргументов.
+        timeout: Максимальное время ожидания в секундах.
+
+    Returns:
+        Результат функции загрузки.
+
+    Raises:
+        TimeoutError: Если загрузка не завершилась за отведённое время.
+    """
+    outcome: dict[str, Any] = {}
+
+    def _target() -> None:
+        try:
+            outcome["value"] = factory()
+        except BaseException as exc:  # пробрасываем исходное исключение загрузки
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=_target, name="chllm-tiktoken-loader", daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        raise TimeoutError(f"Загрузка кодировки tiktoken превысила лимит {timeout:.1f}с.")
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome.get("value")
 
 
 class UsageMetrics(BaseModel):
@@ -142,7 +179,10 @@ class TokenCounter:
             return None
 
         try:
-            self._encoding = tiktoken.encoding_for_model(self._model or "gpt-4")
+            self._encoding = _load_with_timeout(
+                lambda: tiktoken.encoding_for_model(self._model or "gpt-4"),
+                _TIKTOKEN_LOAD_TIMEOUT,
+            )
         except (KeyError, ValueError) as exc:
             logger.warning(
                 "Не удалось подобрать кодировку tiktoken для модели %s: %s. Пробую cl100k_base.",
@@ -150,7 +190,17 @@ class TokenCounter:
                 exc,
             )
             try:
-                self._encoding = tiktoken.get_encoding("cl100k_base")
+                self._encoding = _load_with_timeout(
+                    lambda: tiktoken.get_encoding("cl100k_base"),
+                    _TIKTOKEN_LOAD_TIMEOUT,
+                )
+            except TimeoutError as fallback_exc:
+                logger.warning(
+                    "Загрузка запасной кодировки cl100k_base превысила лимит %.1fс: %s. Используется эвристика.",
+                    _TIKTOKEN_LOAD_TIMEOUT,
+                    fallback_exc,
+                )
+                self._encoding = None
             except (KeyError, ValueError) as fallback_exc:
                 logger.warning(
                     "Не удалось загрузить кодировку cl100k_base: %s. Используется эвристика.",
@@ -163,6 +213,14 @@ class TokenCounter:
                     exc,
                 )
                 self._encoding = None
+        except TimeoutError as exc:
+            logger.warning(
+                "Загрузка кодировки tiktoken для модели %s превысила лимит %.1fс: %s. Используется эвристика.",
+                self._model,
+                _TIKTOKEN_LOAD_TIMEOUT,
+                exc,
+            )
+            self._encoding = None
         except OSError as exc:
             logger.warning(
                 "Не удалось загрузить кодировку tiktoken для модели %s: %s. Используется эвристика.",

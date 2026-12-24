@@ -243,6 +243,7 @@ def handle_openai_api_error(e: BaseException) -> NoReturn:
     if (
         any(isinstance(exc, ConnectionError) for exc in cause_chain)
         or any(sig in chain_type_names for sig in net_signatures)
+        or any("networkerror" in cls.__name__.lower() for exc in cause_chain for cls in type(exc).__mro__)
         or "server disconnected without sending a response" in chain_text
     ):
         msg = f"Ошибка связи с сервером: {type(root_error).__name__} - {root_error!s}"
@@ -265,8 +266,11 @@ def handle_openai_api_error(e: BaseException) -> NoReturn:
     if "user location is not supported" in full_text:
         raise LocationUnsupportedError(f"Заблокировано по геолокации: {response_text}") from e
 
-    # 5.2 Ошибки авторизации (401, 403, требование авторизации)
-    if status_code in (401, 403) or "требуют авторизации" in full_text or "unauthorized" in full_text:
+    # 5.2 Ошибки авторизации (401; 403 без признаков модерации; текстовые маркеры без статуса)
+    moderation_markers = ("content_filter", "safety", "blocked")
+    is_moderation = any(kw in full_text for kw in moderation_markers)
+    auth_text_markers = "требуют авторизации" in full_text or "unauthorized" in full_text
+    if status_code == 401 or (status_code == 403 and not is_moderation) or (status_code is None and auth_text_markers):
         raise AuthenticationError(f"Ошибка авторизации ({status_code}): {response_text}") from e
 
     # 5.3 Недоступность сервера / шлюза (500, 502, 503, 504)

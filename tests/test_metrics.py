@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
 import types
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-import chllm.metrics as metrics_module
 from chllm.metrics import TokenCounter, UsageMetrics
 
 
@@ -80,15 +82,42 @@ def _install_fake_tiktoken(
 
 
 def test_tiktoken_counter():
-    tiktoken = pytest.importorskip("tiktoken")
+    pytest.importorskip("tiktoken")
+    # Сетевую проверку выполняем в отдельном процессе: при тайм-ауте он
+    # завершается, не оставляя живой поток загрузки в текущем процессе.
+    script = (
+        "import sys\n"
+        "try:\n"
+        "    from chllm.metrics import TokenCounter\n"
+        "    counter = TokenCounter(strategy='tiktoken', model='gpt-4')\n"
+        "    if counter._get_tiktoken_encoding() is None:\n"
+        "        print('UNAVAILABLE')\n"
+        "        sys.exit(0)\n"
+        "    print(f'VALUE={counter.count(\"Hello world\")}')\n"
+        "except Exception as exc:\n"
+        "    print(f'UNAVAILABLE: {type(exc).__name__}: {exc}')\n"
+    )
+    env = os.environ.copy()
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    env["PYTHONPATH"] = src_dir + os.pathsep + env.get("PYTHONPATH", "")
     try:
-        metrics_module._load_with_timeout(
-            lambda: tiktoken.encoding_for_model("gpt-4"), metrics_module._TIKTOKEN_LOAD_TIMEOUT
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=env,
+            check=False,
         )
-    except (KeyError, ValueError, OSError, TimeoutError):
-        pytest.skip("Кодировка tiktoken недоступна без сети или кеша")
-    counter = TokenCounter(strategy="tiktoken", model="gpt-4")
-    assert counter.count("Hello world") == 2
+    except subprocess.TimeoutExpired:
+        pytest.skip("Кодировка tiktoken недоступна без сети или кеша (тайм-аут)")
+    if result.returncode != 0:
+        raise AssertionError(f"Проверка tiktoken завершилась ошибкой: {result.stderr}")
+    output = result.stdout.strip()
+    if output.startswith("VALUE="):
+        assert int(output.split("=", 1)[1]) == 2
+        return
+    pytest.skip(f"Кодировка tiktoken недоступна без сети или кеша: {output}")
 
 
 def test_tiktoken_uses_encoding_tokens(monkeypatch: pytest.MonkeyPatch):

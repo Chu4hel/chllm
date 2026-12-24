@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -93,23 +94,39 @@ def test_atomic_write_does_not_delegate_to_chutils(tmp_path: Path) -> None:
     assert target.read_text(encoding="utf-8") == "текст"
 
 
-def test_atomic_write_keeps_other_descriptor_open_on_replace_failure(
+def test_atomic_write_does_not_close_reused_descriptor_on_replace_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Ошибка os.replace не закрывает посторонний файловый дескриптор (регрессия chutils)."""
+    """Ошибка os.replace не закрывает чужой файл, получивший номер временного fd."""
     target = tmp_path / "always_locked.txt"
     other = tmp_path / "other.txt"
-    fd = os.open(other, os.O_CREAT | os.O_RDWR)
+    temp_fds: list[int] = []
+    real_mkstemp = fs_module.tempfile.mkstemp
+
+    def spy_mkstemp(*args: Any, **kwargs: Any) -> tuple[int, str]:
+        fd, name = real_mkstemp(*args, **kwargs)
+        temp_fds.append(fd)
+        return fd, name
+
+    opened: dict[str, int] = {}
 
     def always_fail(src: object, dst: object) -> None:
+        if "fd" not in opened:
+            # Временный дескриптор уже закрыт контекстом fdopen; новый файл
+            # должен получить тот же номер дескриптора.
+            opened["fd"] = os.open(other, os.O_CREAT | os.O_RDWR)
         raise PermissionError("file is locked")
 
+    monkeypatch.setattr(fs_module.tempfile, "mkstemp", spy_mkstemp)
     monkeypatch.setattr(fs_module.os, "replace", always_fail)
     monkeypatch.setattr(fs_module.time, "sleep", lambda _: None)
     try:
         with pytest.raises(PermissionError):
             fs_module.atomic_write(target, "данные")
-        # Дескриптор независимого файла должен остаться открытым.
-        os.fstat(fd)
+        assert temp_fds
+        assert opened["fd"] == temp_fds[0]
+        # Дескриптор нового файла должен остаться открытым.
+        os.fstat(opened["fd"])
     finally:
-        os.close(fd)
+        if "fd" in opened:
+            os.close(opened["fd"])

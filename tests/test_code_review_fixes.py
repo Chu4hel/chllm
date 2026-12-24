@@ -31,11 +31,12 @@ from chllm.exceptions import (
 from chllm.metrics import TokenCounter
 from chllm.multimodal import MultimodalRequest, NormalizedImage, normalize_image, normalize_images
 from chllm.orchestrator import Orchestrator
+from chllm.providers.callable import GenericCallableProvider
 from chllm.providers.error_handling import handle_openai_api_error
 from chllm.providers.google_capabilities import model_supports_vision
 from chllm.providers.google_genai import GoogleGenAIProvider
 from chllm.providers.openai import OpenAICompatibleProvider
-from chllm.providers.pool import KeyPoolProvider, RotationStrategy
+from chllm.providers.pool import KeyPoolProvider, KeyStatus, RotationStrategy
 from chllm.providers.router import OpenAIRouterProvider
 from chllm.summarizer import HierarchicalProcessor, MapReduceConfig
 
@@ -911,6 +912,170 @@ async def test_pool_continues_after_provider_rejects_images_in_ready_messages() 
     assert result == f"vision:{messages}"
     assert rejecting.received == []
     assert vision.received == [messages]
+
+
+# ---------------------------------------------------------------------------
+# Шестой раунд замечаний CodeRabbit (PR #5)
+# ---------------------------------------------------------------------------
+
+
+def test_retry_after_infinite_value_falls_back() -> None:
+    """Бесконечный Retry-After отклоняется: используется тело или значение по умолчанию."""
+    cases = [
+        ('{"error": {"message": "Too many requests", "retryDelay": "75s"}}', 75.0),
+        ("Too many requests", 60.0),
+    ]
+    for body, expected in cases:
+        err = _status_exception(429, body, {"Retry-After": "inf"})
+        with pytest.raises(RateLimitError) as exc_info:
+            handle_openai_api_error(err)
+        assert exc_info.value.retry_delay == expected
+
+
+def test_generic_quota_exceeded_with_minute_limit_stays_rate_limit_error() -> None:
+    """Общий код quota_exceeded при явном минутном лимите остаётся RateLimitError."""
+    body = '{"error": {"code": "quota_exceeded", "message": "Requests per minute limit reached"}}'
+    err = _status_exception(429, body, {})
+    with pytest.raises(RateLimitError):
+        handle_openai_api_error(err)
+
+
+@pytest.mark.asyncio
+async def test_pool_rejects_non_mapping_messages_before_image_scan() -> None:
+    """Несловарный элемент messages даёт InvalidRequestError, а не AttributeError."""
+    pool = KeyPoolProvider.from_providers([_PoolStubProvider("text")])
+    with pytest.raises(InvalidRequestError):
+        await pool.execute({"messages": [{"role": "user", "content": "x"}, "y"]})
+
+
+@pytest.mark.asyncio
+async def test_pool_routes_native_gemini_content_with_image_to_vision_provider() -> None:
+    """Нативный Content/Part с inline_data-изображением направляется vision-провайдеру."""
+    image_part = types.SimpleNamespace(inline_data=types.SimpleNamespace(mime_type="image/png", data=b"png"))
+    content = types.SimpleNamespace(role="user", parts=[image_part])
+    text_only = _PoolStubProvider("textonly", supports_vision=False)
+    vision = _PoolStubProvider("vision", supports_vision=True)
+    pool = KeyPoolProvider.from_providers([text_only, vision], strategy=RotationStrategy.ROUND_ROBIN)
+
+    await pool.execute([content])
+
+    assert text_only.received == []
+    assert vision.received == [[content]]
+
+
+@pytest.mark.asyncio
+async def test_pool_passes_native_text_content_to_text_only_provider() -> None:
+    """Нативный текстовый Content передаётся провайдеру без vision-фильтрации."""
+    content = types.SimpleNamespace(role="user", parts=[types.SimpleNamespace(text="привет")])
+    text_only = _PoolStubProvider("textonly", supports_vision=False)
+    pool = KeyPoolProvider.from_providers([text_only])
+
+    await pool.execute([content])
+
+    assert text_only.received == [[content]]
+
+
+@pytest.mark.asyncio
+async def test_pool_routes_ready_multimodal_messages_to_generic_callable_provider() -> None:
+    """Готовые сообщения с изображениями принимает GenericCallableProvider без упаковщика."""
+    seen: list[object] = []
+
+    async def call(data: object) -> str:
+        seen.append(data)
+        return "ok"
+
+    pool = KeyPoolProvider.from_providers([GenericCallableProvider(call)])
+    messages = [
+        {
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}],
+        }
+    ]
+
+    assert await pool.execute(messages) == "ok"
+    assert seen == [messages]
+
+
+def test_pool_pack_multimodal_prompt_preserves_unrecognized_image(tmp_path) -> None:
+    """Нестандартный элемент изображения сохраняется для пользовательского упаковщика."""
+    image_path = tmp_path / "img.png"
+    data = b"\x89PNG\r\n\x1a\noriginal"
+    image_path.write_bytes(data)
+    pool = KeyPoolProvider.from_providers([_PoolStubProvider("p")])
+
+    request = pool.pack_multimodal_prompt("Опиши", [image_path, "img1"])
+
+    assert isinstance(request, MultimodalRequest)
+    assert isinstance(request.images[0], NormalizedImage)
+    assert request.images[0].data == data
+    assert request.images[1] == "img1"
+
+
+@pytest.mark.asyncio
+async def test_pool_does_not_exhaust_key_on_nested_no_active_keys_error() -> None:
+    """NoActiveKeysError вложенного пула не переводит внешний ключ в EXHAUSTED."""
+    failing = _PoolStubProvider("failing")
+    failing.execute = AsyncMock(side_effect=NoActiveKeysError("нет активных ключей"))  # type: ignore[method-assign]
+    inner = KeyPoolProvider.from_providers([failing])
+    fallback = _PoolStubProvider("fallback")
+    outer = KeyPoolProvider.from_providers([inner, fallback], strategy=RotationStrategy.ROUND_ROBIN)
+
+    result = await outer.execute("запрос")
+
+    assert result == "fallback:запрос"
+    assert outer._keys[0].status == KeyStatus.ACTIVE
+
+
+@pytest.mark.asyncio
+async def test_router_rejects_images_from_extra_payload_when_vision_disabled() -> None:
+    """extra_payload не может подменить messages с изображениями при supports_vision=False."""
+    mock_client = MagicMock()
+    post = AsyncMock()
+    mock_client.post = post
+    messages = [
+        {
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}],
+        }
+    ]
+    provider = OpenAIRouterProvider(
+        client=mock_client,
+        is_blg=False,
+        supports_vision=False,
+        extra_payload={"messages": messages},
+    )
+
+    with pytest.raises(UnsupportedCapabilityError):
+        await provider.generate("привет")
+    post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_pool_all_vision_disabled_rejected_before_reading_images(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Пул без vision-провайдеров отклоняет запрос до чтения файлов изображений."""
+    import chllm.orchestrator as orchestrator_module
+
+    calls = {"n": 0}
+
+    def fail_normalize(image: object) -> object:
+        calls["n"] += 1
+        raise OSError("unreadable image")
+
+    monkeypatch.setattr(orchestrator_module, "normalize_image", fail_normalize)
+    pool = KeyPoolProvider.from_providers([_PoolStubProvider("textonly", supports_vision=False)])
+    orchestrator = Orchestrator(pool)
+
+    with pytest.raises(UnsupportedCapabilityError):
+        await orchestrator.execute_single("Опиши", images=["missing.png"])
+    assert calls["n"] == 0
+
+
+def test_model_supports_vision_supports_flash_aliases() -> None:
+    """Официальные alias Flash и Flash-Lite считаются vision-моделями."""
+    assert model_supports_vision("gemini-flash-latest") is True
+    assert model_supports_vision("gemini-flash-lite-latest") is True
 
 
 # ---------------------------------------------------------------------------

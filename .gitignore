@@ -34,3 +34,9 @@ htmlcov/
 # Project specific
 logs/
 *.log
+.freebuff/
+
+# Internal notes and local tooling
+INTERVIEW_PREP_CHLLM.md
+antigravity.md
+scripts/remove_codebuff_attribution.py

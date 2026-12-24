@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 from ._logging import setup_logger
 
-logger = setup_logger("ch_agent.teams")
+logger = setup_logger("chllm.teams")
 
 AgentKind = Literal["code", "tool_calling"]
 

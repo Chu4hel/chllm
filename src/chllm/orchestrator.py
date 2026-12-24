@@ -28,7 +28,7 @@ from .exceptions import (
     ServiceUnavailableError,
     UnsupportedCapabilityError,
 )
-from .multimodal import ImageInput, normalize_images
+from .multimodal import ImageInput, normalize_image
 from .utils import split_batch
 
 T = TypeVar("T")
@@ -292,11 +292,15 @@ class Orchestrator:
         last_response_text = ""
         if images:
             # Снимок изображений на весь цикл самоисправления: файлы читаются один раз.
-            try:
-                images = tuple(normalize_images(images))
-            except InvalidRequestError:
-                # Нестандартные изображения может интерпретировать сам провайдер.
-                images = tuple(images)
+            # Каждый элемент нормализуется отдельно, чтобы нестандартное изображение
+            # (которое может интерпретировать сам провайдер) не отменяло снимок остальных.
+            snapshot: list[ImageInput] = []
+            for image in images:
+                try:
+                    snapshot.append(normalize_image(image))
+                except InvalidRequestError:
+                    snapshot.append(image)
+            images = tuple(snapshot)
 
         for correction_attempt in range(max_correction_retries + 1):
             try:

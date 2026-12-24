@@ -8,6 +8,10 @@ from typing import Any
 
 from pydantic import BaseModel, Field, computed_field
 
+from ._logging import setup_logger
+
+logger = setup_logger("chllm.metrics")
+
 
 class UsageMetrics(BaseModel):
     """Модель для хранения данных об использовании токенов.
@@ -122,7 +126,8 @@ class TokenCounter:
         """Лениво загружает кодировку tiktoken для выбранной модели.
 
         Returns:
-            Объект Encoding или None, если tiktoken не установлен или модель неизвестна.
+            Объект Encoding или None, если tiktoken не установлен,
+            кодировку не удалось загрузить или модель неизвестна.
         """
         if self._encoding_loaded:
             return self._encoding
@@ -140,6 +145,19 @@ class TokenCounter:
                 self._encoding = tiktoken.get_encoding("cl100k_base")
             except (KeyError, ValueError):
                 self._encoding = None
+            except OSError as exc:
+                logger.warning(
+                    "Не удалось загрузить запасную кодировку cl100k_base: %s. Используется эвристика.",
+                    exc,
+                )
+                self._encoding = None
+        except OSError as exc:
+            logger.warning(
+                "Не удалось загрузить кодировку tiktoken для модели %s: %s. Используется эвристика.",
+                self._model,
+                exc,
+            )
+            self._encoding = None
         return self._encoding
 
     def _heuristic_count(self, text: str, language: str) -> int:

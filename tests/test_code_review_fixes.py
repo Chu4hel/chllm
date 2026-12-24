@@ -1633,3 +1633,47 @@ def test_mark_success_does_not_reactivate_cooldown_or_banned_key() -> None:
     assert active.status == KeyStatus.ACTIVE
     assert active.failure_count == 0
     assert active.status_message == ""
+
+
+def test_url_with_rpm_in_hostname_does_not_trigger_rate_limit() -> None:
+    """URL с 'rpm' в hostname не превращает HTTP 400 в RateLimitError."""
+    httpx = pytest.importorskip("httpx")
+    req = httpx.Request("POST", "https://llm-rpm.example.com/v1/chat/completions")
+    resp = httpx.Response(400, text='{"error":{"message":"Invalid image format"}}', request=req)
+    with pytest.raises(httpx.HTTPStatusError) as err_info:
+        resp.raise_for_status()
+
+    with pytest.raises(CHLLMError) as exc_info:
+        handle_openai_api_error(err_info.value)
+    assert not isinstance(exc_info.value, RateLimitError)
+
+
+def test_mark_rate_limited_does_not_downgrade_or_shorten() -> None:
+    """Поздний 429 не понижает BANNED/EXHAUSTED и не сокращает длинную паузу."""
+    banned = KeyItem(key="b")
+    banned.mark_banned("invalid")
+    banned.mark_rate_limited(60.0)
+    assert banned.status == KeyStatus.BANNED
+
+    exhausted = KeyItem(key="e")
+    exhausted.mark_exhausted(3600.0)
+    exhausted.mark_rate_limited(60.0)
+    assert exhausted.status == KeyStatus.EXHAUSTED
+
+    limited = KeyItem(key="l")
+    limited.mark_rate_limited(600.0)
+    long_until = limited.cooldown_until
+    limited.mark_rate_limited(10.0)
+    assert limited.status == KeyStatus.COOLDOWN
+    assert limited.cooldown_until == long_until
+
+    limited.mark_rate_limited(1200.0)
+    assert limited.cooldown_until > long_until
+
+
+def test_mark_exhausted_does_not_downgrade_banned() -> None:
+    """Позднее исчерпание квоты не снимает BANNED."""
+    banned = KeyItem(key="b")
+    banned.mark_banned("invalid")
+    banned.mark_exhausted(3600.0)
+    assert banned.status == KeyStatus.BANNED

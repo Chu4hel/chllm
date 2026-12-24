@@ -48,9 +48,8 @@ def _content_has_image(item: object) -> bool:
     if isinstance(item, Mapping):
         messages = item.get("messages")
         if isinstance(messages, list):
-            if not all(isinstance(message, Mapping) for message in messages):
-                raise InvalidRequestError("Список messages должен состоять только из словарей сообщений.")
-            return messages_contain_images(messages)
+            mapping_messages = [message for message in messages if isinstance(message, Mapping)]
+            return messages_contain_images(mapping_messages)
         parts = item.get("parts")
         if isinstance(parts, list):
             return any(_part_has_image(part) for part in parts)
@@ -75,9 +74,6 @@ def _data_contains_images(data: object) -> bool:
 
     Returns:
         True, если в запросе есть изображения.
-
-    Raises:
-        InvalidRequestError: Если список messages содержит не словари сообщений.
     """
     if isinstance(data, MultimodalRequest):
         return True
@@ -354,6 +350,8 @@ class KeyPoolProvider:
         Returns:
             True, если провайдер может обработать запрос с изображениями.
         """
+        if isinstance(provider, KeyPoolProvider):
+            return provider._has_multimodal_candidates(require_packer=require_packer)
         if getattr(provider, "supports_vision", None) is False:
             return False
         if not require_packer:
@@ -398,16 +396,13 @@ class KeyPoolProvider:
 
     @property
     def supports_vision(self) -> bool:
-        """Есть ли в пуле провайдер, не запрещающий изображения.
+        """Есть ли в пуле провайдер с упаковщиком изображений и разрешённым vision.
 
-        Возвращает False только если у всех провайдеров пула явно отключён vision
-        (или провайдеров нет). Позволяет оркестратору отклонить запрос до чтения
-        файлов изображений.
+        Возвращает False, если ни один провайдер пула не умеет упаковывать
+        изображения или им явно отключён vision. Позволяет оркестратору отклонить
+        запрос до чтения файлов изображений.
         """
-        providers = self._known_providers()
-        if not providers:
-            return False
-        return any(self._supports_multimodal(provider, require_packer=False) for provider in providers)
+        return self._has_multimodal_candidates(require_packer=True)
 
     def _has_multimodal_candidates(self, *, require_packer: bool = True) -> bool:
         """Проверяет наличие в пуле vision-провайдеров независимо от доступности ключей.

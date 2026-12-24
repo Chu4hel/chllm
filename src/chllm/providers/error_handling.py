@@ -260,32 +260,36 @@ def handle_openai_api_error(e: BaseException) -> NoReturn:
     resp_lower = response_text.lower()
     body_text = resp_lower
     full_text = f"{combined_text} {resp_lower}"
+    # URL в тексте исключения (например, хост llm-rpm.example.com) не должен
+    # срабатывать как маркер лимита; для текстовых эвристик убираем URL.
+    search_text = re.sub(r"https?://\S+", " ", full_text)
+    body_search = re.sub(r"https?://\S+", " ", body_text)
     structured_codes = _structured_error_codes(e, response_text)
 
     # 5.1 Геолокация
-    if "user location is not supported" in full_text:
+    if "user location is not supported" in search_text:
         raise LocationUnsupportedError(f"Заблокировано по геолокации: {response_text}") from e
 
     # 5.2 Ошибки авторизации (401; 403 без признаков модерации; текстовые маркеры без статуса)
     key_block_markers = ("api_key_blocked", "api key blocked", "key blocked", "api_key_expired")
     is_key_block = bool(structured_codes & {"api_key_blocked", "api_key_expired"}) or any(
-        marker in full_text for marker in key_block_markers
+        marker in search_text for marker in key_block_markers
     )
     moderation_codes = {"content_filter", "safety", "prohibited_content", "blocklist"}
     moderation_markers = ("content_filter", "safety", "prohibited_content")
-    is_moderation = bool(structured_codes & moderation_codes) or any(kw in full_text for kw in moderation_markers)
-    auth_text_markers = "требуют авторизации" in full_text or "unauthorized" in full_text
+    is_moderation = bool(structured_codes & moderation_codes) or any(kw in search_text for kw in moderation_markers)
+    auth_text_markers = "требуют авторизации" in search_text or "unauthorized" in search_text
     if status_code == 401 or (status_code == 403 and not is_moderation) or (status_code is None and auth_text_markers):
         raise AuthenticationError(f"Ошибка авторизации ({status_code}): {response_text}") from e
 
     # 5.3 Недоступность сервера / шлюза (500, 502, 503, 504)
     if status_code in (500, 502, 503, 504) or any(
-        kw in full_text for kw in ["bad gateway", "gateway timeout", "service unavailable", "overloaded"]
+        kw in search_text for kw in ["bad gateway", "gateway timeout", "service unavailable", "overloaded"]
     ):
         header_delay = _extract_retry_after(resp_obj)
         retry_delay = header_delay if header_delay is not None else 30.0
         if header_delay is None:
-            match = re.search(r'["\']?retryDelay["\']?:\s*["\']?(\d+(?:\.\d+)?)s?["\']?', full_text, re.IGNORECASE)
+            match = re.search(r'["\']?retryDelay["\']?:\s*["\']?(\d+(?:\.\d+)?)s?["\']?', search_text, re.IGNORECASE)
             if match:
                 try:
                     retry_delay = float(match.group(1))
@@ -297,11 +301,13 @@ def handle_openai_api_error(e: BaseException) -> NoReturn:
         ) from e
 
     # 5.4 Превышение лимитов (429 / RPM vs Суточная квота)
-    retry_delay_match = re.search(r'["\']?retryDelay["\']?:\s*["\']?(\d+(?:\.\d+)?)s?["\']?', full_text, re.IGNORECASE)
+    retry_delay_match = re.search(
+        r'["\']?retryDelay["\']?:\s*["\']?(\d+(?:\.\d+)?)s?["\']?', search_text, re.IGNORECASE
+    )
     # Стандартную HTTP reason phrase («429 Too Many Requests») не считаем признаком
     # минутного лимита — учитываем её только в теле ответа сервера.
     rate_limit_keywords = ("rate limit", "rpm", "tpm", "per minute")
-    is_explicit_rate_limit = any(kw in full_text for kw in rate_limit_keywords) or "too many requests" in body_text
+    is_explicit_rate_limit = any(kw in search_text for kw in rate_limit_keywords) or "too many requests" in body_search
     quota_keywords = (
         "per day",
         "daily quota",
@@ -318,7 +324,7 @@ def handle_openai_api_error(e: BaseException) -> NoReturn:
         "quota_exceeded" in structured_codes and retry_delay_match is None and not is_explicit_rate_limit
     )
     is_daily_quota = structured_quota or (
-        any(kw in full_text for kw in quota_keywords) and retry_delay_match is None and not is_explicit_rate_limit
+        any(kw in search_text for kw in quota_keywords) and retry_delay_match is None and not is_explicit_rate_limit
     )
 
     if is_daily_quota:
@@ -338,7 +344,7 @@ def handle_openai_api_error(e: BaseException) -> NoReturn:
         ) from e
 
     # 5.5 Блокировка контента (блокировку ключа не считаем модерацией)
-    if is_moderation or ("blocked" in full_text and not is_key_block):
+    if is_moderation or ("blocked" in search_text and not is_key_block):
         raise ContentBlockedError(f"Запрос заблокирован фильтром безопасности: {response_text}") from e
 
     if status_code:

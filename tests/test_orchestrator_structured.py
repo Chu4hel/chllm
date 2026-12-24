@@ -89,3 +89,17 @@ async def test_execute_structured_propagates_provider_error_without_retry():
         await orchestrator.execute_structured("Prompt", Product, max_correction_retries=2)
 
     assert mock_provider.execute.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_execute_structured_empty_response_fails_without_retries():
+    """Пустой ответ завершает выполнение сразу с ParsingError, без self-correction."""
+    mock_provider = MagicMock()
+    mock_provider.pack_single_prompt = lambda p: p
+    mock_provider.execute = AsyncMock(return_value="")
+    orchestrator = Orchestrator(mock_provider)
+
+    with pytest.raises(ParsingError, match="пуст"):
+        await orchestrator.execute_structured("Prompt", Product, max_correction_retries=2)
+
+    assert mock_provider.execute.call_count == 1

@@ -17,6 +17,7 @@ from ..exceptions import (
     AuthenticationError,
     CHLLMError,
     ContentBlockedError,
+    EmptyResponseError,
     LocationUnsupportedError,
     ProxyConnectionError,
     QuotaExceededError,
@@ -25,6 +26,34 @@ from ..exceptions import (
 )
 from ..metrics import UsageMetrics
 from ..utils import mask_proxy_url
+
+
+def _build_openai_raw_fragment(message: Any) -> str | None:
+    """Формирует краткий фрагмент сообщения для диагностики пустого ответа.
+
+    Args:
+        message: Поле message из choices[0] ответа OpenAI-совместимого API.
+
+    Returns:
+        Краткая строка с нестандартными полями или None.
+    """
+    if not isinstance(message, dict):
+        text = str(message) if message is not None else ""
+        return text[:300] if text else None
+
+    parts: list[str] = []
+    for key in ("reasoning_content", "reasoning", "refusal"):
+        value = message.get(key)
+        if value:
+            parts.append(f"{key}={str(value)[:200]}")
+    tool_calls = message.get("tool_calls")
+    if tool_calls:
+        tool_info = f"count={len(tool_calls)}" if isinstance(tool_calls, list) else str(tool_calls)[:200]
+        parts.append(f"tool_calls({tool_info})")
+    if parts:
+        return "; ".join(parts)[:500]
+    fallback = str(message)
+    return fallback[:300] if fallback else None
 
 
 class OpenAIRouterProvider:
@@ -232,6 +261,7 @@ class OpenAIRouterProvider:
                 LocationUnsupportedError,
                 ProxyConnectionError,
                 ContentBlockedError,
+                EmptyResponseError,
                 AuthenticationError,
             ),
         ):
@@ -432,12 +462,31 @@ class OpenAIRouterProvider:
 
             choices = data.get("choices", [])
             if not choices:
-                raise ContentBlockedError("Ответ от роутера пустой: отсутствует список choices.")
+                raise EmptyResponseError(
+                    "Ответ от роутера пустой: отсутствует список choices.",
+                    finish_reason=None,
+                    content_length=0,
+                    raw_fragment=None,
+                    provider="router",
+                )
 
-            message = choices[0].get("message", {})
-            content = message.get("content", "")
-            if not content:
-                raise ContentBlockedError("Ответ от роутера содержит пустое поле content.")
+            choice = choices[0] if isinstance(choices, list) and isinstance(choices[0], dict) else {}
+            finish_reason_raw = choice.get("finish_reason")
+            finish_reason = str(finish_reason_raw) if finish_reason_raw is not None else None
+            message = choice.get("message")
+            message_data = message if isinstance(message, dict) else {}
+            content = message_data.get("content")
+            content_length = len(content) if isinstance(content, str) else 0
+            if not content or (isinstance(content, str) and not content.strip()):
+                raw_fragment = _build_openai_raw_fragment(message_data if message_data else message)
+                raise EmptyResponseError(
+                    "Ответ от роутера не содержит текста "
+                    f"(finish_reason={finish_reason}, content_length={content_length}).",
+                    finish_reason=finish_reason,
+                    content_length=content_length,
+                    raw_fragment=raw_fragment,
+                    provider="router",
+                )
 
             return str(content)
 

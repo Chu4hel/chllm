@@ -13,12 +13,79 @@ from ..exceptions import (
     AuthenticationError,
     CHLLMError,
     ContentBlockedError,
+    EmptyResponseError,
     LocationUnsupportedError,
     ProxyConnectionError,
     QuotaExceededError,
     RateLimitError,
     ServiceUnavailableError,
 )
+
+
+def _get_gemini_finish_reason(response: Any) -> str | None:
+    """Извлекает finish_reason первого кандидата ответа Gemini.
+
+    Args:
+        response: Ответ generate_content.
+
+    Returns:
+        Строковое значение finish_reason или None.
+    """
+    if response is None:
+        return None
+    candidates = getattr(response, "candidates", None)
+    if not isinstance(candidates, (list, tuple)) or not candidates:
+        return None
+    finish_reason = getattr(candidates[0], "finish_reason", None)
+    if finish_reason is None:
+        return None
+    value = getattr(finish_reason, "value", finish_reason)
+    return str(value)
+
+
+def _build_gemini_raw_fragment(response: Any) -> str | None:
+    """Формирует краткую диагностику пустого ответа Gemini.
+
+    Args:
+        response: Ответ generate_content.
+
+    Returns:
+        Строка с finish_message, prompt_feedback и составом частей или None.
+    """
+    if response is None:
+        return None
+    parts: list[str] = []
+    candidates = getattr(response, "candidates", None)
+    candidate = candidates[0] if isinstance(candidates, (list, tuple)) and candidates else None
+    if candidate is not None:
+        finish_message = getattr(candidate, "finish_message", None)
+        if isinstance(finish_message, str) and finish_message.strip():
+            parts.append(f"finish_message={finish_message[:300]}")
+        content = getattr(candidate, "content", None)
+        content_parts = getattr(content, "parts", None) if content is not None else None
+        if isinstance(content_parts, (list, tuple)) and content_parts:
+            flags: list[str] = []
+            for part in content_parts:
+                for attr, flag in (
+                    ("thought", "thought"),
+                    ("thought_signature", "thought_signature"),
+                    ("function_call", "function_call"),
+                    ("inline_data", "inline_data"),
+                    ("file_data", "file_data"),
+                ):
+                    if getattr(part, attr, None):
+                        flags.append(flag)
+            unique_flags = list(dict.fromkeys(flags))
+            parts.append(f"parts={len(content_parts)}" + (f" ({', '.join(unique_flags)})" if unique_flags else ""))
+    feedback = getattr(response, "prompt_feedback", None)
+    if feedback:
+        block_reason = getattr(feedback, "block_reason", None)
+        block_reason_message = getattr(feedback, "block_reason_message", None)
+        if block_reason is not None:
+            parts.append(f"block_reason={getattr(block_reason, 'value', block_reason)}")
+        if isinstance(block_reason_message, str) and block_reason_message:
+            parts.append(f"block_reason_message={block_reason_message[:200]}")
+    return "; ".join(parts)[:500] if parts else None
 
 
 def model_supports_thinking(model_name: str) -> bool:
@@ -272,6 +339,7 @@ class GoogleGenAIProvider:
                 LocationUnsupportedError,
                 ProxyConnectionError,
                 ContentBlockedError,
+                EmptyResponseError,
                 AuthenticationError,
             ),
         ):
@@ -482,15 +550,34 @@ class GoogleGenAIProvider:
                     raise call_err
 
             # 4. Проверка блокировки или пустого ответа
-            if not response or not getattr(response, "text", None):
+            response_text = getattr(response, "text", None) if response is not None else None
+            if not response or response_text is None or (isinstance(response_text, str) and not response_text.strip()):
                 feedback = getattr(response, "prompt_feedback", None)
+                finish_reason = _get_gemini_finish_reason(response)
                 if feedback:
-                    block_msg = f"Ответ от Gemini пустой. Фидбек безопасности: {feedback}"
-                else:
-                    block_msg = "Ответ от Gemini пустой."
-                raise ContentBlockedError(block_msg)
+                    raise ContentBlockedError(f"Ответ от Gemini пустой. Фидбек безопасности: {feedback}")
+                blocking_reasons = {
+                    "SAFETY",
+                    "PROHIBITED_CONTENT",
+                    "BLOCKLIST",
+                    "SPII",
+                    "IMAGE_SAFETY",
+                    "RECITATION",
+                }
+                if finish_reason is not None and finish_reason.upper() in blocking_reasons:
+                    raise ContentBlockedError(
+                        f"Ответ от Gemini заблокирован фильтром безопасности (finish_reason={finish_reason})."
+                    )
+                content_length = len(response_text) if isinstance(response_text, str) else 0
+                raise EmptyResponseError(
+                    f"Ответ от Gemini пустой (finish_reason={finish_reason}, content_length={content_length}).",
+                    finish_reason=finish_reason,
+                    content_length=content_length,
+                    raw_fragment=_build_gemini_raw_fragment(response),
+                    provider="google_genai",
+                )
 
-            return str(response.text)
+            return str(response_text)
 
         except Exception as e:
             self.handle_api_error(e)

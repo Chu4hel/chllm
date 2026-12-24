@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 from ._logging import setup_logger
 from .exceptions import (
     ContentBlockedError,
+    EmptyResponseError,
     ParsingError,
     ProxyConnectionError,
     RateLimitError,
@@ -221,8 +222,19 @@ class Orchestrator:
         last_response_text = ""
 
         for correction_attempt in range(max_correction_retries + 1):
-            response_text = await self.execute_single(current_prompt)
+            try:
+                response_text = await self.execute_single(current_prompt)
+            except EmptyResponseError as exc:
+                raise ParsingError(
+                    f"Ответ модели пуст (finish_reason={exc.finish_reason}, длина контента={exc.content_length}). {exc}"
+                ) from exc
             last_response_text = response_text
+
+            if not response_text.strip():
+                raise ParsingError(
+                    "Ответ модели пуст (длина 0). Не удалось распарсить валидные элементы модели "
+                    f"{getattr(response_model, '__name__', str(response_model))}."
+                )
 
             items = parser.parse_items(
                 response_text,

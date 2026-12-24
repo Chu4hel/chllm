@@ -10,6 +10,7 @@ from .pool import NoActiveKeysError
 from .provider import (
     AuthenticationError,
     ContentBlockedError,
+    EmptyResponseError,
     LocationUnsupportedError,
     ProxyConnectionError,
     QuotaExceededError,
@@ -28,6 +29,7 @@ __all__ = [
     "CliTimeoutError",
     "CliToolError",
     "ContentBlockedError",
+    "EmptyResponseError",
     "InvalidRequestError",
     "LocationUnsupportedError",
     "NoActiveKeysError",

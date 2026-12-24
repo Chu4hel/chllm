@@ -37,9 +37,29 @@ class ServiceUnavailableError(CHLLMError):
         "Задержка в секундах перед следующей попыткой"
 
 
+class EmptyResponseError(CHLLMError):
+    """Модель вернула пустой ответ без текста (обрезка, reasoning, отсутствие choices)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        finish_reason: str | None = None,
+        content_length: int = 0,
+        raw_fragment: str | None = None,
+        provider: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.finish_reason: str | None = finish_reason
+        self.content_length: int = content_length
+        self.raw_fragment: str | None = raw_fragment
+        self.provider: str | None = provider
+
+
 __all__ = [
     "AuthenticationError",
     "ContentBlockedError",
+    "EmptyResponseError",
     "LocationUnsupportedError",
     "ProxyConnectionError",
     "QuotaExceededError",

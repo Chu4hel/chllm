@@ -129,25 +129,40 @@ class KeyItem(BaseModel):
     def mark_rate_limited(self, retry_delay: float, message: str = "") -> None:
         """Переводит ключ в состояние кулдауна (429 RPM/TPM).
 
+        Не понижает более строгие состояния BANNED/EXHAUSTED и не сокращает
+        уже установленную более длинную паузу.
+
         Args:
             retry_delay: Задержка в секундах до повторного использования.
             message: Описание причины паузы.
         """
-        self.status = KeyStatus.COOLDOWN
-        self.cooldown_until = time.time() + max(1.0, retry_delay)
         self.failure_count += 1
+        if self.status in (KeyStatus.BANNED, KeyStatus.EXHAUSTED):
+            return
+        new_until = time.time() + max(1.0, retry_delay)
+        if self.status == KeyStatus.COOLDOWN and new_until <= self.cooldown_until:
+            return
+        self.status = KeyStatus.COOLDOWN
+        self.cooldown_until = new_until
         self.status_message = message
 
     def mark_exhausted(self, duration_seconds: float = 28800.0, message: str = "") -> None:
         """Переводит ключ в состояние исчерпанной суточной квоты.
 
+        Не понижает BANNED и не сокращает уже установленную более длинную паузу.
+
         Args:
             duration_seconds: Длительность деактивации (по умолчанию 8 часов).
             message: Описание причины.
         """
-        self.status = KeyStatus.EXHAUSTED
-        self.cooldown_until = time.time() + duration_seconds
         self.failure_count += 1
+        if self.status == KeyStatus.BANNED:
+            return
+        new_until = time.time() + duration_seconds
+        if self.status == KeyStatus.EXHAUSTED and new_until <= self.cooldown_until:
+            return
+        self.status = KeyStatus.EXHAUSTED
+        self.cooldown_until = new_until
         self.status_message = message
 
     def mark_banned(self, message: str = "") -> None:

@@ -389,7 +389,13 @@ class OpenAIRouterProvider:
                 prepared_messages.extend(messages_data)
                 return await self.generate(messages=prepared_messages)
             if "role" in data and "content" in data:
-                return await self.generate(messages=[data])
+                sys_prompt = data.get("system_instruction") or data.get("system_prompt")
+                message_data = {
+                    key: value for key, value in data.items() if key not in ("system_instruction", "system_prompt")
+                }
+                if sys_prompt:
+                    return await self.generate(messages=[{"role": "system", "content": str(sys_prompt)}, message_data])
+                return await self.generate(messages=[message_data])
             prompt = str(data.get("prompt") or data.get("content") or data)
             sys_prompt = data.get("system_instruction") or data.get("system_prompt")
             return await self.generate(prompt, system_instruction=str(sys_prompt) if sys_prompt else None)

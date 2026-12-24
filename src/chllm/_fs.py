@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import os
+import tempfile
 import time
-import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -57,11 +57,14 @@ def atomic_write(path: str | Path, content: str, encoding: str = "utf-8") -> Non
 
     target = Path(path)
     ensure_dir(target.parent)
-    tmp_path = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    # mkstemp даёт уникальное имя с коротким фиксированным префиксом (не зависит
+    # от длины имени цели) и создаёт файл с закрытыми правами 0600.
+    fd, tmp_name = tempfile.mkstemp(prefix=".chllm-", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
     last_error: BaseException | None = None
     wait = 0.05
     try:
-        with open(tmp_path, "w", encoding=encoding) as handle:
+        with os.fdopen(fd, "w", encoding=encoding) as handle:
             handle.write(content)
         for _ in range(5):
             try:

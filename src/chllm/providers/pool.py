@@ -19,7 +19,7 @@ from ..exceptions import (
     RateLimitError,
     UnsupportedCapabilityError,
 )
-from ..multimodal import ImageInput
+from ..multimodal import ImageInput, MultimodalRequest
 from ..orchestrator import LLMProvider
 
 
@@ -277,11 +277,32 @@ class KeyPoolProvider:
             provider = self._get_provider_for_key(chosen.key)
             return chosen, provider
 
+    @staticmethod
+    def _pack_for_provider(provider: LLMProvider, request: MultimodalRequest) -> object:
+        """Упаковывает мультимодальный запрос в формат конкретного провайдера.
+
+        Args:
+            provider: Провайдер, выбранный для выполнения попытки.
+            request: Отложенный мультимодальный запрос.
+
+        Returns:
+            Упакованный запрос для провайдера.
+
+        Raises:
+            UnsupportedCapabilityError: Если провайдер не поддерживает изображения.
+        """
+        packer = getattr(type(provider), "pack_multimodal_prompt", None)
+        if not callable(packer) or getattr(provider, "supports_vision", None) is False:
+            raise UnsupportedCapabilityError(
+                f"Провайдер '{type(provider).__name__}' не поддерживает vision/изображения"
+            )
+        return packer(provider, request.prompt, request.images)
+
     async def execute(self, data: object) -> object:
         """Выполняет запрос с автоматической прозрачной ротацией ключей при сбоях.
 
         Args:
-            data: Данные запроса для провайдера.
+            data: Данные запроса для провайдера или отложенный ``MultimodalRequest``.
 
         Returns:
             Ответ от модели.
@@ -300,7 +321,8 @@ class KeyPoolProvider:
             attempted_keys.add(key_item.key)
 
             try:
-                result = await provider.execute(data)
+                request_data = self._pack_for_provider(provider, data) if isinstance(data, MultimodalRequest) else data
+                result = await provider.execute(request_data)
                 key_item.mark_success()
                 return result
 
@@ -363,31 +385,19 @@ class KeyPoolProvider:
         return prompt
 
     def pack_multimodal_prompt(self, prompt: str, images: Sequence[ImageInput]) -> object:
-        """Делегирует упаковку мультимодального промпта первому доступному провайдеру.
+        """Формирует отложенный мультимодальный запрос для выбранного при исполнении провайдера.
+
+        Пул ключей выбирает исполнителя во время ``execute``, поэтому изображения
+        упаковываются под фактически выбранного провайдера, а не под первого в пуле.
 
         Args:
             prompt: Текст промпта.
             images: Изображения для запроса.
 
         Returns:
-            Упакованный мультимодальный запрос.
-
-        Raises:
-            UnsupportedCapabilityError: Если внутренний провайдер не поддерживает изображения.
+            Обёртка MultimodalRequest с исходными prompt и images.
         """
-        for item in self._keys:
-            provider: Any | None = self._provider_map.get(item.key)
-            if provider is None and self._provider_factory is not None:
-                provider = self._get_provider_for_key(item.key)
-            if provider is None:
-                continue
-            packer = getattr(type(provider), "pack_multimodal_prompt", None)
-            if callable(packer):
-                return provider.pack_multimodal_prompt(prompt, images)
-            raise UnsupportedCapabilityError(
-                f"Провайдер '{type(provider).__name__}' не поддерживает vision/изображения"
-            )
-        raise UnsupportedCapabilityError("Пул не содержит провайдеров с поддержкой vision/изображений")
+        return MultimodalRequest(prompt=prompt, images=tuple(images))
 
     def get_status_summary(self) -> dict[str, Any]:
         """Возвращает сводку по состоянию всех ключей в пуле.

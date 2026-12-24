@@ -60,7 +60,7 @@ class _FakeEncoding:
     def __init__(self, tokens: int) -> None:
         self._tokens = tokens
 
-    def encode(self, text: str) -> list[int]:
+    def encode(self, text: str, disallowed_special: object = ()) -> list[int]:
         return list(range(self._tokens))
 
 
@@ -79,7 +79,11 @@ def _install_fake_tiktoken(
 
 
 def test_tiktoken_counter():
-    pytest.importorskip("tiktoken")
+    tiktoken = pytest.importorskip("tiktoken")
+    try:
+        tiktoken.encoding_for_model("gpt-4")
+    except (KeyError, ValueError, OSError):
+        pytest.skip("Кодировка tiktoken недоступна без сети или кеша")
     counter = TokenCounter(strategy="tiktoken", model="gpt-4")
     assert counter.count("Hello world") == 2
 

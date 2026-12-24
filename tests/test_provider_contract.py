@@ -140,16 +140,17 @@ async def test_contract_list_of_message_dicts_passed_as_messages():
 
     assert _openai_messages(create) == messages
     assert _router_messages(post) == messages
+    # Gemini: системное сообщение уходит в system_instruction, а не в contents пользователем
     contents = _google_contents(generate)
-    assert isinstance(contents, list) and len(contents) == 2
-    assert _google_part_texts(contents[0]) == ["инструкция"]
-    assert _google_part_texts(contents[1]) == ["вопрос"]
+    assert isinstance(contents, list) and len(contents) == 1
+    assert _google_part_texts(contents[0]) == ["вопрос"]
+    assert generate.call_args.kwargs["config"].system_instruction == "инструкция"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("system_key", ["system_instruction", "system_prompt"])
 async def test_contract_dict_messages_with_system_prepended(system_key: str):
-    """dict с messages и системным ключом добавляет системное сообщение первым."""
+    """dict с messages и системным ключом передаёт системную инструкцию отдельно."""
     data = {
         "messages": [{"role": "user", "content": "вопрос"}],
         system_key: "инструкция",
@@ -168,10 +169,11 @@ async def test_contract_dict_messages_with_system_prepended(system_key: str):
     ]
     assert _openai_messages(create) == expected
     assert _router_messages(post) == expected
+    # Gemini: системная инструкция уходит в config.system_instruction, contents — только диалог
     contents = _google_contents(generate)
-    assert isinstance(contents, list) and len(contents) == 2
-    assert _google_part_texts(contents[0]) == ["инструкция"]
-    assert _google_part_texts(contents[1]) == ["вопрос"]
+    assert isinstance(contents, list) and len(contents) == 1
+    assert _google_part_texts(contents[0]) == ["вопрос"]
+    assert generate.call_args.kwargs["config"].system_instruction == "инструкция"
 
 
 @pytest.mark.asyncio

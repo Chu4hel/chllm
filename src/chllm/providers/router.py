@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from typing import Any, NoReturn
 
 from .._logging import setup_logger
-from ..exceptions import EmptyResponseError, InvalidRequestError
+from ..exceptions import ContentBlockedError, EmptyResponseError, InvalidRequestError
 from ..metrics import UsageMetrics
 from ..multimodal import ImageInput, build_openai_multimodal_messages
 from ..utils import mask_proxy_url
@@ -319,6 +319,10 @@ class OpenAIRouterProvider:
             message_data = message if isinstance(message, dict) else {}
             content = message_data.get("content")
             content_length = len(content) if isinstance(content, str) else 0
+            if finish_reason and finish_reason.lower() == "content_filter":
+                raise ContentBlockedError(
+                    f"Ответ от роутера заблокирован фильтром безопасности (finish_reason={finish_reason})."
+                )
             if not content or (isinstance(content, str) and not content.strip()):
                 raw_fragment = build_openai_raw_fragment(message_data if message_data else message)
                 raise EmptyResponseError(

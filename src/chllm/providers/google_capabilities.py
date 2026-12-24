@@ -3,6 +3,21 @@
 from __future__ import annotations
 
 
+def _normalize_model_name(model_name: str) -> str:
+    """Приводит имя модели к нижнему регистру и убирает ресурсный префикс ``models/``.
+
+    Args:
+        model_name: Имя модели Gemini (например, 'models/gemini-2.5-flash').
+
+    Returns:
+        Нормализованное имя модели.
+    """
+    name = model_name.strip().lower()
+    if name.startswith("models/"):
+        name = name[len("models/") :]
+    return name
+
+
 def model_supports_thinking(model_name: str) -> bool:
     """Проверяет, поддерживает ли модель управление параметрами thinking.
 
@@ -14,7 +29,7 @@ def model_supports_thinking(model_name: str) -> bool:
     """
     if not model_name:
         return False
-    name = model_name.lower()
+    name = _normalize_model_name(model_name)
     return "thinking" in name or "2.5" in name or "3." in name or "gemini-3" in name
 
 
@@ -29,7 +44,7 @@ def model_supports_vision(model_name: str) -> bool:
     """
     if not model_name:
         return False
-    name = model_name.lower()
+    name = _normalize_model_name(model_name)
     excluded = ("embedding", "aqa", "imagen", "veo", "lyria")
     if any(token in name for token in excluded):
         return False

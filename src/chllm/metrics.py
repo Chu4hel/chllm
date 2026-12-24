@@ -90,7 +90,8 @@ class TokenCounter:
         if self._strategy == "tiktoken":
             encoding = self._get_tiktoken_encoding()
             if encoding is not None:
-                return len(encoding.encode(text))
+                # Буквальные спецпоследовательности (например, <|endoftext|>) считаем обычным текстом.
+                return len(encoding.encode(text, disallowed_special=()))
 
         # Если язык не указан, используем 'default'
         return self._heuristic_count(text, language or "default")
@@ -120,7 +121,8 @@ class TokenCounter:
             item_len = len(text) * scaling_factor
             total_chars += item_len + per_item_overhead_chars
 
-        return self.count(" " * int(total_chars), language=language)
+        # Заполнитель из пробелов оцениваем эвристикой: точная токенизация пробелов занижает прогноз.
+        return self._heuristic_count(" " * int(total_chars), language)
 
     def _get_tiktoken_encoding(self) -> Any | None:
         """Лениво загружает кодировку tiktoken для выбранной модели.

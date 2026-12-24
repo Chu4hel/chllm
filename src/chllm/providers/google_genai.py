@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, NoReturn
 
 from pydantic import BaseModel, Field
 
 from .._logging import setup_logger
 from ..exceptions import ContentBlockedError, EmptyResponseError, InvalidRequestError
-from ..multimodal import ImageInput, build_gemini_content, build_gemini_contents_from_messages, coerce_gemini_contents
+from ..multimodal import (
+    ImageInput,
+    build_gemini_content,
+    build_gemini_contents_from_messages,
+    coerce_gemini_contents,
+    split_gemini_system_instruction,
+)
 from .google_capabilities import model_supports_thinking, model_supports_vision
 from .google_errors import handle_gemini_api_error
 
@@ -424,6 +430,31 @@ class GoogleGenAIProvider:
         except Exception as e:
             self.handle_api_error(e)
 
+    async def _generate_from_messages(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        system_instruction: str | None = None,
+    ) -> str:
+        """Преобразует сообщения Chat API в contents Gemini и выполняет запрос.
+
+        Сообщения с ролью ``system`` извлекаются в параметр ``system_instruction``
+        и не передаются как пользовательский текст.
+
+        Args:
+            messages: Сообщения с ролями и контентом.
+            system_instruction: Системная инструкция из параметров запроса.
+
+        Returns:
+            Строковый ответ модели.
+        """
+        message_system, dialog = split_gemini_system_instruction(messages)
+        parts = [part for part in (str(system_instruction) if system_instruction else None, message_system) if part]
+        merged_system = "\n\n".join(parts) if parts else None
+        contents = build_gemini_contents_from_messages(dialog)
+        if not contents:
+            return await self.generate("", system_instruction=merged_system)
+        return await self.generate(contents=contents, system_instruction=merged_system)
+
     async def execute(self, data: object) -> str:
         """Выполняет запрос к LLM в рамках протокола LLMProvider.
 
@@ -441,7 +472,7 @@ class GoogleGenAIProvider:
             if all(isinstance(item, str) for item in data):
                 return await self.generate("\n".join(data))
             if all(isinstance(item, dict) for item in data):
-                return await self.generate(contents=build_gemini_contents_from_messages(data))
+                return await self._generate_from_messages(data)
             coerced_list = coerce_gemini_contents(data)
             if coerced_list is not None:
                 return await self.generate(contents=coerced_list)
@@ -451,11 +482,9 @@ class GoogleGenAIProvider:
         if isinstance(data, dict):
             if isinstance(data.get("messages"), list):
                 sys_prompt = data.get("system_instruction") or data.get("system_prompt")
-                prepared: list[dict[str, Any]] = [{"role": "system", "content": str(sys_prompt)}] if sys_prompt else []
-                prepared.extend(data["messages"])
-                return await self.generate(contents=build_gemini_contents_from_messages(prepared))
+                return await self._generate_from_messages(data["messages"], system_instruction=sys_prompt)
             if "role" in data and "content" in data:
-                return await self.generate(contents=build_gemini_contents_from_messages([data]))
+                return await self._generate_from_messages([data])
             prompt = str(data.get("prompt") or data.get("content") or data)
             sys_prompt = data.get("system_instruction") or data.get("system_prompt")
             return await self.generate(prompt, system_instruction=str(sys_prompt) if sys_prompt else None)

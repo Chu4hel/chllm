@@ -30,6 +30,22 @@ class NormalizedImage:
     mime_type: str
 
 
+@dataclass(frozen=True)
+class MultimodalRequest:
+    """Отложенный мультимодальный запрос для провайдера-пула.
+
+    Пул ключей выбирает конкретного провайдера во время выполнения, поэтому
+    упаковка текста и изображений откладывается до выбора провайдера.
+
+    Attributes:
+        prompt: Текст промпта.
+        images: Изображения для прикрепления.
+    """
+
+    prompt: str
+    images: tuple[ImageInput, ...]
+
+
 def _detect_mime_from_bytes(data: bytes) -> str | None:
     """Определяет MIME-тип изображения по сигнатуре байтов.
 
@@ -95,7 +111,11 @@ def _load_image_path(path: Path) -> NormalizedImage:
     Raises:
         InvalidRequestError: Если файл не найден, пуст или MIME не определён.
     """
-    if not path.is_file():
+    try:
+        exists = path.is_file()
+    except OSError:
+        exists = False
+    if not exists:
         raise InvalidRequestError(f"Файл изображения не найден: {path}")
     data = path.read_bytes()
     if not data:
@@ -134,7 +154,12 @@ def normalize_image(image: ImageInput) -> NormalizedImage:
         if image.startswith("data:"):
             return _parse_data_url(image)
         path = Path(image)
-        if path.is_file():
+        try:
+            is_file = path.is_file()
+        except OSError:
+            # Длинная строка base64 может превысить лимит длины имени файла (ENAMETOOLONG).
+            is_file = False
+        if is_file:
             return _load_image_path(path)
         try:
             decoded = base64.b64decode(image, validate=True)
@@ -207,11 +232,47 @@ def build_gemini_content(prompt: str, images: Sequence[ImageInput]) -> Any:
     return types.Content(role="user", parts=parts)
 
 
+def split_gemini_system_instruction(
+    messages: Sequence[Mapping[str, Any]],
+) -> tuple[str | None, list[Mapping[str, Any]]]:
+    """Отделяет системные сообщения от диалоговых для Gemini.
+
+    Сообщения с ролью ``system`` не превращаются в пользовательские: их текст
+    объединяется в системную инструкцию для параметра ``system_instruction``.
+
+    Args:
+        messages: Сообщения с ролями и контентом.
+
+    Returns:
+        Кортеж (системная инструкция или None, сообщения диалога).
+    """
+    system_parts: list[str] = []
+    dialog: list[Mapping[str, Any]] = []
+    for message in messages:
+        if str(message.get("role", "user")) != "system":
+            dialog.append(message)
+            continue
+        content = message.get("content")
+        if isinstance(content, list):
+            text = "\n".join(
+                str(block.get("text", ""))
+                for block in content
+                if isinstance(block, Mapping) and block.get("type") == "text"
+            )
+        else:
+            text = "" if content is None else str(content)
+        if text:
+            system_parts.append(text)
+    return ("\n\n".join(system_parts) if system_parts else None), dialog
+
+
 def build_gemini_contents_from_messages(messages: Sequence[Mapping[str, Any]]) -> list[Any]:
     """Преобразует OpenAI-совместимые сообщения в contents Gemini.
 
     Args:
         messages: Сообщения с ролями и текстом или content-блоками.
+            Сообщения с ролью ``system`` пропускаются — их следует передавать
+            через :func:`split_gemini_system_instruction` и ``system_instruction``.
 
     Returns:
         Список объектов types.Content.
@@ -221,6 +282,8 @@ def build_gemini_contents_from_messages(messages: Sequence[Mapping[str, Any]]) -
     contents: list[Any] = []
     for message in messages:
         raw_role = str(message.get("role", "user"))
+        if raw_role == "system":
+            continue
         role = "model" if raw_role == "assistant" else "user"
         raw_content = message.get("content")
         parts: list[Any] = []

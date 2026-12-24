@@ -65,6 +65,23 @@ def build_openai_raw_fragment(message: Any) -> str | None:
     return fallback[:300] if fallback else None
 
 
+def _is_timeout_error(exc: BaseException) -> bool:
+    """Проверяет, является ли исключение таймаутом или прерыванием запроса.
+
+    Учитывает встроенные таймауты и иерархию классов httpx (``ReadTimeout``,
+    ``ConnectTimeout``, ``WriteTimeout``, ``PoolTimeout`` и их предков).
+
+    Args:
+        exc: Проверяемое исключение.
+
+    Returns:
+        True, если исключение относится к таймаутам или прерываниям.
+    """
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError, asyncio.CancelledError)):
+        return True
+    return any("timeout" in cls.__name__.lower() for cls in type(exc).__mro__)
+
+
 def handle_openai_api_error(e: BaseException) -> NoReturn:
     """Классифицирует ошибки OpenAI-совместимого клиента в типизированные исключения chllm.
 
@@ -85,7 +102,7 @@ def handle_openai_api_error(e: BaseException) -> NoReturn:
         Ничего не возвращает (всегда возбуждает типизированное исключение NoReturn).
     """
     # 1. Если это таймаут или прерывание запроса
-    if isinstance(e, (asyncio.TimeoutError, TimeoutError, asyncio.CancelledError)):
+    if _is_timeout_error(e):
         raise ProxyConnectionError(f"Таймаут или прерывание запроса: {type(e).__name__}") from e
 
     # 2. Если уже типизированная ошибка библиотеки
@@ -113,6 +130,9 @@ def handle_openai_api_error(e: BaseException) -> NoReturn:
             break
         visited.add(id(candidate))
         root_error = candidate
+
+    if _is_timeout_error(root_error):
+        raise ProxyConnectionError(f"Таймаут или прерывание запроса: {type(root_error).__name__}") from e
 
     error_type_name = type(e).__name__.lower()
     root_type_name = type(root_error).__name__.lower()

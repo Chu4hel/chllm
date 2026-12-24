@@ -35,6 +35,18 @@ T = TypeVar("T")
 logger = setup_logger(__name__)
 
 
+def _is_message_history(data: object) -> bool:
+    """Проверяет, является ли список историей сообщений Chat API (неделимой).
+
+    Args:
+        data: Данные запроса.
+
+    Returns:
+        True, если data — непустой список словарей-сообщений.
+    """
+    return isinstance(data, list) and bool(data) and all(isinstance(item, Mapping) for item in data)
+
+
 def _extract_text_from_result(result: Any) -> str:
     """Извлекает текстовое содержимое из ответа провайдера.
 
@@ -217,7 +229,7 @@ class Orchestrator:
             UnsupportedCapabilityError: Если провайдер не поддерживает изображения.
             CHLLMError: Ошибки вызова провайдера пробрасываются без подавления.
         """
-        if not prompt:
+        if not prompt and not images:
             return ""
 
         if images:
@@ -331,8 +343,9 @@ class Orchestrator:
 
             except ContentBlockedError:
                 # Если контент заблокирован, ретраи бессмысленны,
-                # пробуем поделить батч, если это список.
-                if isinstance(data, list) and len(data) > 1:
+                # пробуем поделить батч, если это список независимых элементов,
+                # но не историю сообщений Chat API.
+                if isinstance(data, list) and len(data) > 1 and not _is_message_history(data):
                     self._logger.warning("Контент заблокирован. Пробую разделить батч.")
                     return await self._split_and_execute(data)
                 raise

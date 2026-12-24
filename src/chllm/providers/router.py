@@ -254,7 +254,7 @@ class OpenAIRouterProvider:
             if messages_contain_images(messages):
                 raise UnsupportedCapabilityError(f"Модель '{self.model}' не поддерживает vision/изображения")
             extra_messages = self.extra_payload.get("messages")
-            if isinstance(extra_messages, list):
+            if isinstance(extra_messages, (list, tuple)):
                 if not all(isinstance(item, Mapping) for item in extra_messages):
                     raise InvalidRequestError("Список messages должен состоять только из словарей сообщений.")
                 if messages_contain_images(extra_messages):

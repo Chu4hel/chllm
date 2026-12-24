@@ -323,6 +323,13 @@ def build_gemini_contents_from_messages(messages: Sequence[Mapping[str, Any]]) -
                     image_url = block.get("image_url")
                     url = image_url.get("url") if isinstance(image_url, Mapping) else image_url
                     if isinstance(url, str):
+                        if url.startswith(("http://", "https://")):
+                            raise InvalidRequestError(
+                                "Gemini-провайдер не загружает изображения по URL. "
+                                "Передайте data URL, base64 или bytes."
+                            )
+                        if not url.startswith("data:"):
+                            raise InvalidRequestError("Поле image_url должно содержать data URL.")
                         image = normalize_image(url)
                         parts.append(types.Part.from_bytes(data=image.data, mime_type=image.mime_type))
         if not parts:

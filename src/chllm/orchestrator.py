@@ -21,13 +21,14 @@ from ._logging import setup_logger
 from .exceptions import (
     ContentBlockedError,
     EmptyResponseError,
+    InvalidRequestError,
     ParsingError,
     ProxyConnectionError,
     RateLimitError,
     ServiceUnavailableError,
     UnsupportedCapabilityError,
 )
-from .multimodal import ImageInput
+from .multimodal import ImageInput, normalize_images
 from .utils import split_batch
 
 T = TypeVar("T")
@@ -289,6 +290,13 @@ class Orchestrator:
         parser = RobustLLMParser(logger=self._logger)
         current_prompt = prompt
         last_response_text = ""
+        if images:
+            # Снимок изображений на весь цикл самоисправления: файлы читаются один раз.
+            try:
+                images = tuple(normalize_images(images))
+            except InvalidRequestError:
+                # Нестандартные изображения может интерпретировать сам провайдер.
+                images = tuple(images)
 
         for correction_attempt in range(max_correction_retries + 1):
             try:

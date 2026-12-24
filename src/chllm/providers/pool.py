@@ -156,6 +156,7 @@ class KeyPoolProvider:
         self._provider_factory = provider_factory
         self._current_index = 0
         self._lock = asyncio.Lock()
+        self._last_batch_support: bool | None = None
 
         if providers is not None:
             for idx, prov in enumerate(providers):
@@ -311,13 +312,34 @@ class KeyPoolProvider:
             )
         return packer(provider, request.prompt, request.images)
 
-    @property
-    def supports_batch_lists(self) -> bool:
-        """Признак поддержки списков-батчей внутренними провайдерами пула.
+    def _has_multimodal_candidates(self) -> bool:
+        """Проверяет наличие в пуле vision-провайдеров независимо от доступности ключей.
 
         Returns:
-            True, только если все известные провайдеры пула поддерживают батч-списки.
+            True, если хотя бы у одного провайдера пула есть vision-возможности.
         """
+        for item in self._keys:
+            provider = self._provider_map.get(item.key)
+            if provider is None and self._provider_factory is not None:
+                try:
+                    provider = self._get_provider_for_key(item.key)
+                except Exception:
+                    continue
+            if provider is not None and self._supports_multimodal(provider):
+                return True
+        return False
+
+    @property
+    def supports_batch_lists(self) -> bool:
+        """Признак поддержки списков-батчей провайдером, выбранным в последней попытке.
+
+        Returns:
+            Значение ``supports_batch_lists`` выбранного провайдера; если попыток
+            ещё не было — True, только если все известные провайдеры пула
+            поддерживают батч-списки.
+        """
+        if self._last_batch_support is not None:
+            return self._last_batch_support
         providers: list[Any] = list(self._provider_map.values())
         if not providers:
             return False
@@ -350,13 +372,14 @@ class KeyPoolProvider:
             except NoActiveKeysError as e:
                 if last_error is not None:
                     raise last_error from e
-                if saw_unsupported:
+                if saw_unsupported and not self._has_multimodal_candidates():
                     raise UnsupportedCapabilityError(
                         "Пул не содержит провайдеров с поддержкой vision/изображений"
                     ) from e
                 raise
 
             attempted_keys.add(key_item.key)
+            self._last_batch_support = getattr(provider, "supports_batch_lists", True) is not False
 
             if multimodal and not self._supports_multimodal(provider):
                 saw_unsupported = True
@@ -401,6 +424,16 @@ class KeyPoolProvider:
                 self.logger.warning(
                     "Сетевая ошибка на ключе %s: %s. Пробуем следующий ключ.",
                     key_item.key[:6] + "...",
+                    err,
+                )
+
+            except UnsupportedCapabilityError as err:
+                if not multimodal:
+                    raise
+                saw_unsupported = True
+                self.logger.info(
+                    "Провайдер %s не поддерживает vision/изображения; пропуск для мультимодального запроса: %s",
+                    type(provider).__name__,
                     err,
                 )
 

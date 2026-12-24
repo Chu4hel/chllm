@@ -121,30 +121,35 @@ def handle_openai_api_error(e: BaseException) -> NoReturn:
     ):
         raise e
 
-    # 3. Разворачивание причин
-    root_error: BaseException = e
-    visited: set[int] = {id(root_error)}
+    # 3. Разворачивание причин (сохраняем всю цепочку, включая промежуточные звенья)
+    cause_chain: list[BaseException] = [e]
+    visited: set[int] = {id(e)}
+    current: BaseException = e
     while True:
-        candidate = root_error.__cause__ or root_error.__context__
+        candidate = current.__cause__ or current.__context__
         if candidate is None or id(candidate) in visited:
             break
         visited.add(id(candidate))
-        root_error = candidate
+        cause_chain.append(candidate)
+        current = candidate
+    root_error = cause_chain[-1]
 
-    if _is_timeout_error(root_error):
+    if any(_is_timeout_error(exc) for exc in cause_chain):
         raise ProxyConnectionError(f"Таймаут или прерывание запроса: {type(root_error).__name__}") from e
 
-    error_type_name = type(e).__name__.lower()
-    root_type_name = type(root_error).__name__.lower()
+    chain_type_names = " ".join(type(exc).__name__.lower() for exc in cause_chain)
+    chain_text = " ".join(str(exc).lower() for exc in cause_chain)
     error_str = str(e).lower()
     root_str = str(root_error).lower()
     combined_text = f"{error_str} {root_str}"
 
-    # 4. Сетевые ошибки httpx и сокетов
+    # 4. Сетевые ошибки httpx и сокетов (в т.ч. обёрнутые в APIConnectionError)
     net_signatures = (
         "readerror",
         "timeoutexception",
         "connecterror",
+        "apiconnectionerror",
+        "connectionerror",
         "proxyerror",
         "networkerror",
         "remoteprotocolerror",
@@ -152,11 +157,9 @@ def handle_openai_api_error(e: BaseException) -> NoReturn:
         "connectionrefusederror",
     )
     if (
-        isinstance(e, ConnectionError)
-        or isinstance(root_error, ConnectionError)
-        or any(sig in error_type_name for sig in net_signatures)
-        or any(sig in root_type_name for sig in net_signatures)
-        or "server disconnected without sending a response" in combined_text
+        any(isinstance(exc, ConnectionError) for exc in cause_chain)
+        or any(sig in chain_type_names for sig in net_signatures)
+        or "server disconnected without sending a response" in chain_text
     ):
         msg = f"Ошибка связи с сервером: {type(root_error).__name__} - {root_error!s}"
         raise ProxyConnectionError(msg) from e
@@ -170,6 +173,7 @@ def handle_openai_api_error(e: BaseException) -> NoReturn:
     if resp_obj is not None and hasattr(resp_obj, "text"):
         response_text = str(resp_obj.text)
     resp_lower = response_text.lower()
+    body_text = resp_lower
     full_text = f"{combined_text} {resp_lower}"
 
     # 5.1 Геолокация
@@ -198,8 +202,10 @@ def handle_openai_api_error(e: BaseException) -> NoReturn:
 
     # 5.4 Превышение лимитов (429 / RPM vs Суточная квота)
     retry_delay_match = re.search(r'["\']?retryDelay["\']?:\s*["\']?(\d+(?:\.\d+)?)s?["\']?', full_text, re.IGNORECASE)
-    rate_limit_keywords = ("rate limit", "rpm", "tpm", "per minute", "too many requests")
-    is_explicit_rate_limit = any(kw in full_text for kw in rate_limit_keywords)
+    # Стандартную HTTP reason phrase («429 Too Many Requests») не считаем признаком
+    # минутного лимита — учитываем её только в теле ответа сервера.
+    rate_limit_keywords = ("rate limit", "rpm", "tpm", "per minute")
+    is_explicit_rate_limit = any(kw in full_text for kw in rate_limit_keywords) or "too many requests" in body_text
     quota_keywords = (
         "per day",
         "daily quota",

@@ -137,9 +137,13 @@ class KeyItem(BaseModel):
             message: Описание причины паузы.
         """
         self.failure_count += 1
-        if self.status in (KeyStatus.BANNED, KeyStatus.EXHAUSTED):
+        if self.status == KeyStatus.BANNED:
             return
         new_until = time.time() + max(1.0, retry_delay)
+        if self.status == KeyStatus.EXHAUSTED:
+            if new_until > self.cooldown_until:
+                self.cooldown_until = new_until
+            return
         if self.status == KeyStatus.COOLDOWN and new_until <= self.cooldown_until:
             return
         self.status = KeyStatus.COOLDOWN

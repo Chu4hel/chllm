@@ -284,10 +284,12 @@ class HierarchicalProcessor:
                     index=idx + 1,
                     total=total_chunks,
                 )
-                res = await self._orchestrator.execute_single(prompt)
-                completed_count += 1
-                await self._notify_progress(on_progress, "map", completed_count, total_chunks)
-                return res or ""
+                try:
+                    res = await self._orchestrator.execute_single(prompt)
+                    return res or ""
+                finally:
+                    completed_count += 1
+                    await self._notify_progress(on_progress, "map", completed_count, total_chunks)
 
             batch_results = await processor.process(
                 list(enumerate(chunks)),

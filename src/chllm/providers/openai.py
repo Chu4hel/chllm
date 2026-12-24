@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, NoReturn
 
-from ..exceptions import InvalidRequestError
+from ..exceptions import ContentBlockedError, EmptyResponseError, InvalidRequestError
 from ..multimodal import ImageInput, build_openai_multimodal_messages
+from .error_handling import build_openai_raw_fragment, handle_openai_api_error
 
 
 class OpenAICompatibleProvider:
@@ -60,6 +61,9 @@ class OpenAICompatibleProvider:
 
         Raises:
             InvalidRequestError: Если список содержит элементы неподдерживаемых типов.
+            EmptyResponseError: Если ответ не содержит текста; ошибка включает finish_reason и фрагмент.
+            ContentBlockedError: Если ответ заблокирован фильтром безопасности (finish_reason=content_filter).
+            CHLLMError: Классифицированные ошибки клиента (авторизация, лимиты, сеть и т.п.).
         """
         messages: list[dict[str, Any]]
         if isinstance(data, str):
@@ -89,19 +93,72 @@ class OpenAICompatibleProvider:
         else:
             messages = [{"role": "user", "content": str(data)}]
 
-        response = await self.client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            temperature=self.temperature,
-            **self.extra_kwargs,
-        )
+        try:
+            response = await self.client.chat.completions.create(
+                model=self.model,
+                messages=messages,
+                temperature=self.temperature,
+                **self.extra_kwargs,
+            )
 
-        # Извлекаем текст ответа
-        if hasattr(response, "choices") and response.choices:
-            choice = response.choices[0]
-            if hasattr(choice, "message") and hasattr(choice.message, "content"):
-                return choice.message.content or ""
-        return str(response)
+            choices = getattr(response, "choices", None)
+            if not choices:
+                raise EmptyResponseError(
+                    "Ответ OpenAI-совместимого API пустой: отсутствует список choices.",
+                    finish_reason=None,
+                    content_length=0,
+                    raw_fragment=None,
+                    provider="openai",
+                )
+
+            choice = choices[0]
+            finish_reason_raw = getattr(choice, "finish_reason", None)
+            finish_reason = str(finish_reason_raw) if finish_reason_raw is not None else None
+            message = getattr(choice, "message", None)
+            content = getattr(message, "content", None)
+            content_length = len(content) if isinstance(content, str) else 0
+
+            if finish_reason and finish_reason.lower() == "content_filter":
+                raise ContentBlockedError(
+                    f"Ответ OpenAI-совместимого API заблокирован фильтром безопасности (finish_reason={finish_reason})."
+                )
+
+            if not content or (isinstance(content, str) and not content.strip()):
+                raise EmptyResponseError(
+                    "Ответ OpenAI-совместимого API не содержит текста "
+                    f"(finish_reason={finish_reason}, content_length={content_length}).",
+                    finish_reason=finish_reason,
+                    content_length=content_length,
+                    raw_fragment=build_openai_raw_fragment(message),
+                    provider="openai",
+                )
+
+            return str(content)
+        except Exception as e:
+            self.handle_api_error(e)
+
+    def handle_api_error(self, e: BaseException) -> NoReturn:
+        """Классифицирует ошибки клиента OpenAI-совместимого API.
+
+        Делегирует общую duck-typed классификацию в ``handle_openai_api_error``.
+
+        Args:
+            e: Исходное исключение клиента (httpx, openai, LiteLLM и т.п.).
+
+        Raises:
+            ProxyConnectionError: При ошибках сети, прокси или таймаутах.
+            RateLimitError: При коде 429 (RPM/TPM).
+            QuotaExceededError: При исчерпании суточной квоты.
+            ServiceUnavailableError: При ошибках 500, 502, 503, 504.
+            AuthenticationError: При кодах 401, 403 или требовании авторизации.
+            ContentBlockedError: При цензуре контента.
+            LocationUnsupportedError: При гео-блокировках.
+            CHLLMError: При остальных ошибках.
+
+        Returns:
+            Ничего не возвращает (всегда возбуждает типизированное исключение NoReturn).
+        """
+        handle_openai_api_error(e)
 
     def pack_single_prompt(self, prompt: str) -> object:
         """Упаковывает промпт в структуру сообщений Chat API.

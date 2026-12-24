@@ -6,57 +6,17 @@ vLLM, LiteLLM, Ollama, LocalAI и удаленным OpenAI-совместимы
 
 from __future__ import annotations
 
-import asyncio
-import re
 import urllib.parse
 import uuid
 from collections.abc import Sequence
 from typing import Any, NoReturn
 
 from .._logging import setup_logger
-from ..exceptions import (
-    AuthenticationError,
-    CHLLMError,
-    ContentBlockedError,
-    EmptyResponseError,
-    InvalidRequestError,
-    LocationUnsupportedError,
-    ProxyConnectionError,
-    QuotaExceededError,
-    RateLimitError,
-    ServiceUnavailableError,
-)
+from ..exceptions import EmptyResponseError, InvalidRequestError
 from ..metrics import UsageMetrics
 from ..multimodal import ImageInput, build_openai_multimodal_messages
 from ..utils import mask_proxy_url
-
-
-def _build_openai_raw_fragment(message: Any) -> str | None:
-    """Формирует краткий фрагмент сообщения для диагностики пустого ответа.
-
-    Args:
-        message: Поле message из choices[0] ответа OpenAI-совместимого API.
-
-    Returns:
-        Краткая строка с нестандартными полями или None.
-    """
-    if not isinstance(message, dict):
-        text = str(message) if message is not None else ""
-        return text[:300] if text else None
-
-    parts: list[str] = []
-    for key in ("reasoning_content", "reasoning", "refusal"):
-        value = message.get(key)
-        if value:
-            parts.append(f"{key}={str(value)[:200]}")
-    tool_calls = message.get("tool_calls")
-    if tool_calls:
-        tool_info = f"count={len(tool_calls)}" if isinstance(tool_calls, list) else str(tool_calls)[:200]
-        parts.append(f"tool_calls({tool_info})")
-    if parts:
-        return "; ".join(parts)[:500]
-    fallback = str(message)
-    return fallback[:300] if fallback else None
+from .error_handling import build_openai_raw_fragment, handle_openai_api_error
 
 
 class OpenAIRouterProvider:
@@ -237,6 +197,8 @@ class OpenAIRouterProvider:
     def handle_api_error(self, e: BaseException) -> NoReturn:
         """Разбирает ошибки сети, прокси и HTTP-статусов роутера.
 
+        Делегирует общую классификацию в ``handle_openai_api_error``.
+
         Args:
             e: Исходное исключение.
 
@@ -253,137 +215,7 @@ class OpenAIRouterProvider:
         Returns:
             Ничего не возвращает (всегда возбуждает типизированное исключение NoReturn).
         """
-        # 1. Если это таймаут или прерывание запроса
-        if isinstance(e, (asyncio.TimeoutError, TimeoutError, asyncio.CancelledError)):
-            raise ProxyConnectionError(f"Таймаут или прерывание запроса к роутеру: {type(e).__name__}") from e
-
-        # 2. Если уже типизированная ошибка библиотеки
-        if isinstance(
-            e,
-            (
-                RateLimitError,
-                QuotaExceededError,
-                ServiceUnavailableError,
-                LocationUnsupportedError,
-                ProxyConnectionError,
-                ContentBlockedError,
-                EmptyResponseError,
-                AuthenticationError,
-            ),
-        ):
-            raise e
-
-        # 3. Разворачивание причин
-        root_error: BaseException = e
-        visited: set[int] = {id(root_error)}
-        while True:
-            candidate = root_error.__cause__ or root_error.__context__
-            if candidate is None or id(candidate) in visited:
-                break
-            visited.add(id(candidate))
-            root_error = candidate
-
-        error_type_name = type(e).__name__.lower()
-        root_type_name = type(root_error).__name__.lower()
-        error_str = str(e).lower()
-        root_str = str(root_error).lower()
-        combined_text = f"{error_str} {root_str}"
-
-        # 4. Сетевые ошибки httpx и сокетов
-        net_signatures = (
-            "readerror",
-            "timeoutexception",
-            "connecterror",
-            "proxyerror",
-            "networkerror",
-            "remoteprotocolerror",
-            "connectionreseterror",
-            "connectionrefusederror",
-        )
-        if (
-            any(sig in error_type_name for sig in net_signatures)
-            or any(sig in root_type_name for sig in net_signatures)
-            or "server disconnected without sending a response" in combined_text
-        ):
-            msg = f"Ошибка связи с роутером/сервером: {type(root_error).__name__} - {root_error!s}"
-            raise ProxyConnectionError(msg) from e
-
-        # 5. Обработка HTTPStatusError от httpx
-        resp_obj = getattr(e, "response", None)
-        status_code = getattr(resp_obj, "status_code", None)
-        response_text = ""
-        if resp_obj is not None and hasattr(resp_obj, "text"):
-            response_text = str(resp_obj.text)
-        resp_lower = response_text.lower()
-        full_text = f"{combined_text} {resp_lower}"
-
-        # 5.1 Геолокация
-        if "user location is not supported" in full_text:
-            raise LocationUnsupportedError(f"Заблокировано по геолокации роутера: {response_text}") from e
-
-        # 5.2 Ошибки авторизации (401, 403, требование авторизации)
-        if status_code in (401, 403) or "требуют авторизации" in full_text or "unauthorized" in full_text:
-            raise AuthenticationError(f"Ошибка авторизации роутера ({status_code}): {response_text}") from e
-
-        # 5.3 Недоступность сервера / шлюза (500, 502, 503, 504)
-        if status_code in (500, 502, 503, 504) or any(
-            kw in full_text for kw in ["bad gateway", "gateway timeout", "service unavailable", "overloaded"]
-        ):
-            retry_delay = 30.0
-            match = re.search(r'["\']?retryDelay["\']?:\s*["\']?(\d+(?:\.\d+)?)s?["\']?', full_text, re.IGNORECASE)
-            if match:
-                try:
-                    retry_delay = float(match.group(1))
-                except ValueError:
-                    retry_delay = 30.0
-            raise ServiceUnavailableError(
-                f"Роутер/шлюз временно недоступен ({status_code}): {response_text}. Повтор через {retry_delay}с.",
-                retry_delay=retry_delay,
-            ) from e
-
-        # 5.4 Превышение лимитов (429 / RPM vs Суточная квота)
-        retry_delay_match = re.search(
-            r'["\']?retryDelay["\']?:\s*["\']?(\d+(?:\.\d+)?)s?["\']?', full_text, re.IGNORECASE
-        )
-        quota_keywords = (
-            "per day",
-            "daily quota",
-            "day quota",
-            "исчерпали квоту",
-            "исчерпана квота",
-            "исчерпан",
-            "quota exceeded",
-            "free tier quota exhausted",
-        )
-        is_daily_quota = (
-            any(kw in full_text for kw in quota_keywords)
-            and retry_delay_match is None
-            and "rate limit" not in full_text
-        )
-
-        if is_daily_quota:
-            raise QuotaExceededError(f"Исчерпана суточная квота роутера: {response_text}") from e
-
-        if status_code == 429 or "rate limit" in full_text or "too many requests" in full_text:
-            retry_delay = 60.0
-            if retry_delay_match:
-                try:
-                    retry_delay = float(retry_delay_match.group(1))
-                except ValueError:
-                    retry_delay = 60.0
-            raise RateLimitError(
-                f"Превышен временный лимит запросов роутера (429). Пауза {retry_delay}с.",
-                retry_delay=retry_delay,
-            ) from e
-
-        # 5.5 Блокировка контента
-        if "content_filter" in full_text or "safety" in full_text or "blocked" in full_text:
-            raise ContentBlockedError(f"Запрос заблокирован фильтром безопасности: {response_text}") from e
-
-        if status_code:
-            raise CHLLMError(f"HTTP ошибка роутера ({status_code}): {response_text}") from e
-
-        raise CHLLMError(f"Неизвестная ошибка роутера: {type(e).__name__} - {e}") from e
+        handle_openai_api_error(e)
 
     async def generate(
         self,
@@ -488,7 +320,7 @@ class OpenAIRouterProvider:
             content = message_data.get("content")
             content_length = len(content) if isinstance(content, str) else 0
             if not content or (isinstance(content, str) and not content.strip()):
-                raw_fragment = _build_openai_raw_fragment(message_data if message_data else message)
+                raw_fragment = build_openai_raw_fragment(message_data if message_data else message)
                 raise EmptyResponseError(
                     "Ответ от роутера не содержит текста "
                     f"(finish_reason={finish_reason}, content_length={content_length}).",

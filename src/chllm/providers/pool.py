@@ -19,7 +19,7 @@ from ..exceptions import (
     RateLimitError,
     UnsupportedCapabilityError,
 )
-from ..multimodal import ImageInput, MultimodalRequest
+from ..multimodal import ImageInput, MultimodalRequest, normalize_images
 from ..orchestrator import LLMProvider
 
 
@@ -278,6 +278,19 @@ class KeyPoolProvider:
             return chosen, provider
 
     @staticmethod
+    def _supports_multimodal(provider: LLMProvider) -> bool:
+        """Проверяет, пригоден ли провайдер для мультимодального запроса.
+
+        Args:
+            provider: Проверяемый провайдер.
+
+        Returns:
+            True, если провайдер умеет упаковывать изображения и не запрещает их.
+        """
+        packer = getattr(type(provider), "pack_multimodal_prompt", None)
+        return callable(packer) and getattr(provider, "supports_vision", None) is not False
+
+    @staticmethod
     def _pack_for_provider(provider: LLMProvider, request: MultimodalRequest) -> object:
         """Упаковывает мультимодальный запрос в формат конкретного провайдера.
 
@@ -298,17 +311,38 @@ class KeyPoolProvider:
             )
         return packer(provider, request.prompt, request.images)
 
+    @property
+    def supports_batch_lists(self) -> bool:
+        """Признак поддержки списков-батчей внутренними провайдерами пула.
+
+        Returns:
+            True, только если все известные провайдеры пула поддерживают батч-списки.
+        """
+        providers: list[Any] = list(self._provider_map.values())
+        if not providers:
+            return False
+        return all(getattr(provider, "supports_batch_lists", True) is not False for provider in providers)
+
     async def execute(self, data: object) -> object:
         """Выполняет запрос с автоматической прозрачной ротацией ключей при сбоях.
+
+        Для мультимодального запроса провайдеры без поддержки vision пропускаются:
+        выбирается следующий доступный провайдер пула.
 
         Args:
             data: Данные запроса для провайдера или отложенный ``MultimodalRequest``.
 
         Returns:
             Ответ от модели.
+
+        Raises:
+            NoActiveKeysError: Если ни один ключ не смог обработать запрос.
+            UnsupportedCapabilityError: Если для мультимодального запроса в пуле нет подходящих провайдеров.
         """
         attempted_keys: set[str] = set()
         last_error: Exception | None = None
+        multimodal = isinstance(data, MultimodalRequest)
+        saw_unsupported = False
 
         while len(attempted_keys) < len(self._keys):
             try:
@@ -316,9 +350,21 @@ class KeyPoolProvider:
             except NoActiveKeysError as e:
                 if last_error is not None:
                     raise last_error from e
+                if saw_unsupported:
+                    raise UnsupportedCapabilityError(
+                        "Пул не содержит провайдеров с поддержкой vision/изображений"
+                    ) from e
                 raise
 
             attempted_keys.add(key_item.key)
+
+            if multimodal and not self._supports_multimodal(provider):
+                saw_unsupported = True
+                self.logger.info(
+                    "Провайдер %s не поддерживает vision/изображения; пропуск для мультимодального запроса.",
+                    type(provider).__name__,
+                )
+                continue
 
             try:
                 request_data = self._pack_for_provider(provider, data) if isinstance(data, MultimodalRequest) else data
@@ -365,6 +411,9 @@ class KeyPoolProvider:
         if last_error is not None:
             raise last_error
 
+        if saw_unsupported:
+            raise UnsupportedCapabilityError("Пул не содержит провайдеров с поддержкой vision/изображений")
+
         raise NoActiveKeysError("Все ключи в пуле были опробованы и отклонили запрос.")
 
     def pack_single_prompt(self, prompt: str) -> object:
@@ -389,15 +438,18 @@ class KeyPoolProvider:
 
         Пул ключей выбирает исполнителя во время ``execute``, поэтому изображения
         упаковываются под фактически выбранного провайдера, а не под первого в пуле.
+        Изображения заранее нормализуются в неизменяемые байты, чтобы при ротации
+        не перечитывать файл по пути.
 
         Args:
             prompt: Текст промпта.
             images: Изображения для запроса.
 
         Returns:
-            Обёртка MultimodalRequest с исходными prompt и images.
+            Обёртка MultimodalRequest со снимком prompt и images.
         """
-        return MultimodalRequest(prompt=prompt, images=tuple(images))
+        snapshot = tuple(normalize_images(images))
+        return MultimodalRequest(prompt=prompt, images=snapshot)
 
     def get_status_summary(self) -> dict[str, Any]:
         """Возвращает сводку по состоянию всех ключей в пуле.

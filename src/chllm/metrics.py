@@ -138,14 +138,24 @@ class TokenCounter:
         try:
             import tiktoken
         except ImportError:
+            logger.warning("Пакет tiktoken не установлен. Используется эвристическая оценка токенов.")
             return None
 
         try:
             self._encoding = tiktoken.encoding_for_model(self._model or "gpt-4")
-        except (KeyError, ValueError):
+        except (KeyError, ValueError) as exc:
+            logger.warning(
+                "Не удалось подобрать кодировку tiktoken для модели %s: %s. Пробую cl100k_base.",
+                self._model,
+                exc,
+            )
             try:
                 self._encoding = tiktoken.get_encoding("cl100k_base")
-            except (KeyError, ValueError):
+            except (KeyError, ValueError) as fallback_exc:
+                logger.warning(
+                    "Не удалось загрузить кодировку cl100k_base: %s. Используется эвристика.",
+                    fallback_exc,
+                )
                 self._encoding = None
             except OSError as exc:
                 logger.warning(

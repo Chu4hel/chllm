@@ -13,13 +13,20 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import chllm._fs as fs_module
-from chllm.exceptions import ContentBlockedError, ProxyConnectionError, UnsupportedCapabilityError
+import chllm.metrics as metrics_module
+from chllm.exceptions import (
+    ContentBlockedError,
+    InvalidRequestError,
+    ProxyConnectionError,
+    UnsupportedCapabilityError,
+)
 from chllm.metrics import TokenCounter
-from chllm.multimodal import MultimodalRequest, normalize_image
+from chllm.multimodal import MultimodalRequest, normalize_image, normalize_images
 from chllm.orchestrator import Orchestrator
 from chllm.providers.error_handling import handle_openai_api_error
 from chllm.providers.google_capabilities import model_supports_vision
 from chllm.providers.google_genai import GoogleGenAIProvider
+from chllm.providers.openai import OpenAICompatibleProvider
 from chllm.providers.pool import KeyPoolProvider, RotationStrategy
 from chllm.providers.router import OpenAIRouterProvider
 
@@ -277,6 +284,7 @@ class _PoolStubProvider:
         self.tag = tag
         self.supports_vision = supports_vision
         self.received: list[object] = []
+        self.packed_image_data: list[list[bytes]] = []
 
     async def execute(self, data: object) -> str:
         self.received.append(data)
@@ -286,32 +294,224 @@ class _PoolStubProvider:
         return prompt
 
     def pack_multimodal_prompt(self, prompt: str, images: Sequence[str]) -> str:
-        return f"{self.tag}-packed:{prompt}:{list(images)}"
+        normalized = normalize_images(images)  # type: ignore[arg-type]
+        self.packed_image_data.append([image.data for image in normalized])
+        return f"{self.tag}-packed:{prompt}"
 
 
 @pytest.mark.asyncio
 async def test_pool_packs_multimodal_for_selected_provider() -> None:
     """В смешанном пуле каждый провайдер получает изображения в своём формате."""
+    png = b"\x89PNG\r\n\x1a\nfake"
     first = _PoolStubProvider("first")
     second = _PoolStubProvider("second")
     pool = KeyPoolProvider.from_providers([first, second], strategy=RotationStrategy.ROUND_ROBIN)
 
-    request = pool.pack_multimodal_prompt("Опиши", ["img"])
+    request = pool.pack_multimodal_prompt("Опиши", [png])
     assert isinstance(request, MultimodalRequest)
 
-    assert await pool.execute(request) == "first:first-packed:Опиши:['img']"
-    assert await pool.execute(request) == "second:second-packed:Опиши:['img']"
-    assert first.received == ["first-packed:Опиши:['img']"]
-    assert second.received == ["second-packed:Опиши:['img']"]
+    assert await pool.execute(request) == "first:first-packed:Опиши"
+    assert await pool.execute(request) == "second:second-packed:Опиши"
+    assert first.received == ["first-packed:Опиши"]
+    assert second.received == ["second-packed:Опиши"]
+    assert first.packed_image_data == [[png]]
+    assert second.packed_image_data == [[png]]
 
 
 @pytest.mark.asyncio
 async def test_pool_multimodal_raises_for_provider_without_vision() -> None:
     """Провайдер с supports_vision=False не получает изображения."""
+    png = b"\x89PNG\r\n\x1a\nfake"
     provider = _PoolStubProvider("novision", supports_vision=False)
     pool = KeyPoolProvider.from_providers([provider])
 
-    request = pool.pack_multimodal_prompt("Опиши", ["img"])
+    request = pool.pack_multimodal_prompt("Опиши", [png])
     with pytest.raises(UnsupportedCapabilityError):
         await pool.execute(request)
     assert provider.received == []
+
+
+@pytest.mark.asyncio
+async def test_pool_skips_unsuitable_provider_for_multimodal() -> None:
+    """В смешанном пуле текстовый провайдер пропускается в пользу мультимодального."""
+    png = b"\x89PNG\r\n\x1a\nfake"
+    text_only = _PoolStubProvider("textonly", supports_vision=False)
+    multimodal = _PoolStubProvider("vision", supports_vision=True)
+    pool = KeyPoolProvider.from_providers([text_only, multimodal], strategy=RotationStrategy.ROUND_ROBIN)
+
+    request = pool.pack_multimodal_prompt("Опиши", [png])
+    assert await pool.execute(request) == "vision:vision-packed:Опиши"
+    assert text_only.received == []
+    assert multimodal.received == ["vision-packed:Опиши"]
+
+
+@pytest.mark.asyncio
+async def test_pool_snapshot_images_before_rotation(tmp_path) -> None:
+    """Путь к изображению читается один раз при упаковке; замена файла не меняет запрос."""
+    original = b"\x89PNG\r\n\x1a\noriginal"
+    image_path = tmp_path / "image.png"
+    image_path.write_bytes(original)
+
+    first = _PoolStubProvider("first")
+    first.execute = AsyncMock(side_effect=ProxyConnectionError("lost"))  # type: ignore[method-assign]
+    second = _PoolStubProvider("second")
+    pool = KeyPoolProvider.from_providers([first, second], strategy=RotationStrategy.ROUND_ROBIN)
+
+    request = pool.pack_multimodal_prompt("Опиши", [str(image_path)])
+    image_path.write_bytes(b"\x89PNG\r\n\x1a\nreplaced")
+
+    assert await pool.execute(request) == "second:second-packed:Опиши"
+    assert second.packed_image_data == [[original]]
+
+
+# ---------------------------------------------------------------------------
+# Второй раунд замечаний CodeRabbit: сообщения, батчи, провайдеры, метрики
+# ---------------------------------------------------------------------------
+
+
+def _openai_mock() -> tuple[OpenAICompatibleProvider, AsyncMock]:
+    mock_client = MagicMock()
+    mock_choice = MagicMock()
+    mock_choice.message.content = "ok"
+    mock_response = MagicMock()
+    mock_response.choices = [mock_choice]
+    create = AsyncMock(return_value=mock_response)
+    mock_client.chat.completions.create = create
+    return OpenAICompatibleProvider(client=mock_client, model="test-model"), create
+
+
+def _router_mock() -> tuple[OpenAIRouterProvider, AsyncMock]:
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = {"choices": [{"message": {"content": "ok"}}]}
+    post = AsyncMock(return_value=mock_response)
+    mock_client.post = post
+    return OpenAIRouterProvider(client=mock_client, is_blg=False), post
+
+
+def _google_mock() -> tuple[GoogleGenAIProvider, AsyncMock]:
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.text = "ok"
+    generate = AsyncMock(return_value=mock_response)
+    mock_client.aio.models.generate_content = generate
+    return GoogleGenAIProvider(client=mock_client), generate
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_does_not_split_unified_prompt_for_batchless_provider() -> None:
+    """Провайдер со склейкой list[str] (supports_batch_lists=False) не получает части."""
+    provider = MagicMock()
+    provider.pack_single_prompt = lambda p: p
+    provider.supports_batch_lists = False
+    provider.execute = AsyncMock(side_effect=ContentBlockedError("blocked"))
+    orchestrator = Orchestrator(provider)
+
+    with pytest.raises(ContentBlockedError):
+        await orchestrator.execute(["часть 1", "часть 2"])
+
+    provider.execute.assert_awaited_once_with(["часть 1", "часть 2"])
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_splits_non_message_dict_batch() -> None:
+    """Список словарей без role/content — батч независимых задач, а не история сообщений."""
+    provider = MagicMock()
+    provider.pack_single_prompt = lambda p: p
+
+    async def execute(data: object) -> str:
+        if isinstance(data, list) and len(data) > 1:
+            raise ContentBlockedError("blocked")
+        return f"ok:{data}"
+
+    provider.execute = AsyncMock(side_effect=execute)
+    orchestrator = Orchestrator(provider)
+
+    result = await orchestrator.execute([{"text": "a"}, {"text": "b"}])
+
+    assert result == ["ok:[{'text': 'a'}]", "ok:[{'text': 'b'}]"]
+
+
+@pytest.mark.asyncio
+async def test_router_generate_preserves_system_instruction_with_messages() -> None:
+    """generate(messages=..., system_instruction=...) добавляет системное сообщение, не мутируя вход."""
+    provider, post = _router_mock()
+    input_messages = [{"role": "user", "content": "Вопрос"}]
+
+    assert await provider.generate(messages=input_messages, system_instruction="Верни JSON") == "ok"
+
+    sent = post.call_args.kwargs["json"]["messages"]
+    assert sent == [
+        {"role": "system", "content": "Верни JSON"},
+        {"role": "user", "content": "Вопрос"},
+    ]
+    assert input_messages == [{"role": "user", "content": "Вопрос"}]
+
+
+@pytest.mark.asyncio
+async def test_providers_reject_mixed_messages_list() -> None:
+    """Смешанный список messages отклоняется через InvalidRequestError у всех провайдеров."""
+    data = {"messages": [{"role": "user", "content": "x"}, "y"]}
+    openai_provider, _ = _openai_mock()
+    router, _ = _router_mock()
+    google, _ = _google_mock()
+
+    for provider in (openai_provider, router, google):
+        with pytest.raises(InvalidRequestError):
+            await provider.execute(data)
+
+
+@pytest.mark.asyncio
+async def test_google_rejects_images_when_supports_vision_false() -> None:
+    """supports_vision=False не пропускает image_url в сообщениях в Gemini SDK."""
+    mock_client = MagicMock()
+    generate = AsyncMock()
+    mock_client.aio.models.generate_content = generate
+    provider = GoogleGenAIProvider(client=mock_client, supports_vision=False)
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "что на фото"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            ],
+        }
+    ]
+
+    with pytest.raises(UnsupportedCapabilityError):
+        await provider.execute(messages)
+    generate.assert_not_awaited()
+
+
+def test_tiktoken_missing_package_warns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Отсутствие tiktoken сопровождается предупреждением о переходе на эвристику."""
+    fake_logger = MagicMock()
+    monkeypatch.setattr(metrics_module, "logger", fake_logger)
+    monkeypatch.setitem(sys.modules, "tiktoken", None)
+    counter = TokenCounter(strategy="tiktoken", model="gpt-4")
+
+    assert counter.count("Hello world", language="en") == 5
+    assert fake_logger.warning.called
+
+
+def test_tiktoken_unknown_model_warns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Неизвестная модель tiktoken сопровождается предупреждением о запасной кодировке."""
+    fake_logger = MagicMock()
+    monkeypatch.setattr(metrics_module, "logger", fake_logger)
+
+    class _Encoding:
+        def encode(self, text: str, disallowed_special: object = ()) -> list[int]:
+            return [1, 2]
+
+    def encoding_for_model(model: str) -> Any:
+        raise KeyError(model)
+
+    fake_module = types.ModuleType("tiktoken")
+    fake_module.encoding_for_model = encoding_for_model  # type: ignore[attr-defined]
+    fake_module.get_encoding = lambda name: _Encoding()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "tiktoken", fake_module)
+    counter = TokenCounter(strategy="tiktoken", model="unknown-model")
+
+    assert counter.count("Hello world") == 2
+    assert fake_logger.warning.called

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import urllib.parse
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, NoReturn
 
 from .._logging import setup_logger
@@ -25,6 +25,9 @@ class OpenAIRouterProvider:
     Реализует управление сессиями BLG (Browser LLM Gateway), пулы соединений,
     извлечение метрик UsageMetrics и интеллектуальный разбор кодов ошибок HTTP.
     """
+
+    # Список строк трактуется как единый промпт (склейка через "\n"), а не батч задач.
+    supports_batch_lists = False
 
     def __init__(
         self,
@@ -243,6 +246,9 @@ class OpenAIRouterProvider:
             if system_instruction:
                 messages.append({"role": "system", "content": system_instruction})
             messages.append({"role": "user", "content": prompt})
+        elif system_instruction:
+            # Не мутируем переданный список и не теряем системную инструкцию.
+            messages = [{"role": "system", "content": system_instruction}, *messages]
 
         session_id = self._create_request_session_id()
 
@@ -363,11 +369,14 @@ class OpenAIRouterProvider:
             raise InvalidRequestError("Список данных должен состоять только из строк или словарей сообщений.")
         if isinstance(data, dict):
             if isinstance(data.get("messages"), list):
+                messages_data = data["messages"]
+                if not all(isinstance(item, Mapping) for item in messages_data):
+                    raise InvalidRequestError("Список messages должен состоять только из словарей сообщений.")
                 sys_prompt = data.get("system_instruction") or data.get("system_prompt")
                 prepared_messages: list[dict[str, Any]] = (
                     [{"role": "system", "content": str(sys_prompt)}] if sys_prompt else []
                 )
-                prepared_messages.extend(data["messages"])
+                prepared_messages.extend(messages_data)
                 return await self.generate(messages=prepared_messages)
             if "role" in data and "content" in data:
                 return await self.generate(messages=[data])

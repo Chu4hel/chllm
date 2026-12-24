@@ -38,13 +38,18 @@ logger = setup_logger(__name__)
 def _is_message_history(data: object) -> bool:
     """Проверяет, является ли список историей сообщений Chat API (неделимой).
 
+    Отличает сообщения от произвольных словарей-записей батча по полям
+    ``role`` и ``content``.
+
     Args:
         data: Данные запроса.
 
     Returns:
-        True, если data — непустой список словарей-сообщений.
+        True, если data — непустой список словарей-сообщений Chat API.
     """
-    return isinstance(data, list) and bool(data) and all(isinstance(item, Mapping) for item in data)
+    if not isinstance(data, list) or not data:
+        return False
+    return all(isinstance(item, Mapping) and "role" in item and "content" in item for item in data)
 
 
 def _extract_text_from_result(result: Any) -> str:
@@ -344,8 +349,8 @@ class Orchestrator:
             except ContentBlockedError:
                 # Если контент заблокирован, ретраи бессмысленны,
                 # пробуем поделить батч, если это список независимых элементов,
-                # но не историю сообщений Chat API.
-                if isinstance(data, list) and len(data) > 1 and not _is_message_history(data):
+                # но не историю сообщений Chat API и не единый промпт провайдера.
+                if self._can_split_list(data):
                     self._logger.warning("Контент заблокирован. Пробую разделить батч.")
                     return await self._split_and_execute(data)
                 raise
@@ -388,6 +393,24 @@ class Orchestrator:
 
         if last_error:
             raise last_error
+
+    def _can_split_list(self, data: object) -> bool:
+        """Определяет, можно ли делить список как батч независимых задач.
+
+        Учитывает семантику провайдера: встроенные провайдеры склеивают
+        ``list[str]`` в единый промпт и помечены ``supports_batch_lists = False``.
+
+        Args:
+            data: Данные запроса.
+
+        Returns:
+            True, если список можно разделить на части после блокировки контента.
+        """
+        if not isinstance(data, list) or len(data) <= 1:
+            return False
+        if _is_message_history(data):
+            return False
+        return getattr(self._provider, "supports_batch_lists", True) is not False
 
     async def _split_and_execute(self, batch: list[Any]) -> list[Any]:
         """Рекурсивно делит батч пополам и выполняет части."""

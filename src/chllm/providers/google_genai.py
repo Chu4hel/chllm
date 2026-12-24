@@ -9,7 +9,7 @@ from typing import Any, NoReturn
 from pydantic import BaseModel, Field
 
 from .._logging import setup_logger
-from ..exceptions import ContentBlockedError, EmptyResponseError, InvalidRequestError
+from ..exceptions import ContentBlockedError, EmptyResponseError, InvalidRequestError, UnsupportedCapabilityError
 from ..multimodal import (
     ImageInput,
     build_gemini_content,
@@ -106,6 +106,9 @@ class GoogleGenAIProvider:
     Обеспечивает интеллектуальный разбор сетевых ошибок и квот (429 RPM vs Quota, гео-блокировки, прокси),
     поддержку динамического плавающего таймаута и автоматический fallback параметров thinking.
     """
+
+    # Список строк трактуется как единый промпт (склейка через "\n"), а не батч задач.
+    supports_batch_lists = False
 
     def __init__(
         self,
@@ -430,6 +433,24 @@ class GoogleGenAIProvider:
         except Exception as e:
             self.handle_api_error(e)
 
+    def _ensure_vision_supported(self, messages: Sequence[Mapping[str, Any]]) -> None:
+        """Проверяет, допустимы ли изображения в сообщениях при ``supports_vision=False``.
+
+        Args:
+            messages: Сообщения с ролями и контентом.
+
+        Raises:
+            UnsupportedCapabilityError: Если в сообщениях есть изображения, а модель их не поддерживает.
+        """
+        if self.supports_vision is not False:
+            return
+        for message in messages:
+            content = message.get("content")
+            if isinstance(content, list) and any(
+                isinstance(block, Mapping) and block.get("type") == "image_url" for block in content
+            ):
+                raise UnsupportedCapabilityError(f"Модель '{self.model}' не поддерживает vision/изображения")
+
     async def _generate_from_messages(
         self,
         messages: Sequence[Mapping[str, Any]],
@@ -447,6 +468,7 @@ class GoogleGenAIProvider:
         Returns:
             Строковый ответ модели.
         """
+        self._ensure_vision_supported(messages)
         message_system, dialog = split_gemini_system_instruction(messages)
         parts = [part for part in (str(system_instruction) if system_instruction else None, message_system) if part]
         merged_system = "\n\n".join(parts) if parts else None
@@ -481,8 +503,11 @@ class GoogleGenAIProvider:
             )
         if isinstance(data, dict):
             if isinstance(data.get("messages"), list):
+                messages_data = data["messages"]
+                if not all(isinstance(item, Mapping) for item in messages_data):
+                    raise InvalidRequestError("Список messages должен состоять только из словарей сообщений.")
                 sys_prompt = data.get("system_instruction") or data.get("system_prompt")
-                return await self._generate_from_messages(data["messages"], system_instruction=sys_prompt)
+                return await self._generate_from_messages(messages_data, system_instruction=sys_prompt)
             if "role" in data and "content" in data:
                 return await self._generate_from_messages([data])
             prompt = str(data.get("prompt") or data.get("content") or data)

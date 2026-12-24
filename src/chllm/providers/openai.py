@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, NoReturn
 
 from ..exceptions import ContentBlockedError, EmptyResponseError, InvalidRequestError
@@ -16,6 +16,9 @@ class OpenAICompatibleProvider:
     Работает с AsyncOpenAI, LiteLLM, Ollama, vLLM, DeepSeek и др.
     Не требует жесткой зависимости от пакета openai в проекте.
     """
+
+    # Список строк трактуется как единый промпт (склейка через "\n"), а не батч задач.
+    supports_batch_lists = False
 
     def __init__(
         self,
@@ -79,9 +82,12 @@ class OpenAICompatibleProvider:
                 raise InvalidRequestError("Список данных должен состоять только из строк или словарей сообщений.")
         elif isinstance(data, dict):
             if isinstance(data.get("messages"), list):
+                messages_data = data["messages"]
+                if not all(isinstance(item, Mapping) for item in messages_data):
+                    raise InvalidRequestError("Список messages должен состоять только из словарей сообщений.")
                 sys_prompt = data.get("system_instruction") or data.get("system_prompt")
                 prepared: list[dict[str, Any]] = [{"role": "system", "content": str(sys_prompt)}] if sys_prompt else []
-                prepared.extend(data["messages"])
+                prepared.extend(messages_data)
                 messages = prepared
             elif "role" in data and "content" in data:
                 messages = [data]

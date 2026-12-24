@@ -14,8 +14,6 @@ from typing import Any
 
 from .exceptions import InvalidRequestError
 
-ImageInput = bytes | str | os.PathLike[str]
-
 
 @dataclass(frozen=True)
 class NormalizedImage:
@@ -28,6 +26,9 @@ class NormalizedImage:
 
     data: bytes
     mime_type: str
+
+
+ImageInput = bytes | str | os.PathLike[str] | NormalizedImage
 
 
 @dataclass(frozen=True)
@@ -133,7 +134,8 @@ def normalize_image(image: ImageInput) -> NormalizedImage:
     """Приводит одно изображение к байтам и MIME-типу.
 
     Args:
-        image: Байты, путь к файлу, data URL или base64-строка.
+        image: Байты, путь к файлу, data URL, base64-строка или уже
+            нормализованное изображение (возвращается как есть).
 
     Returns:
         Нормализованное изображение.
@@ -141,6 +143,8 @@ def normalize_image(image: ImageInput) -> NormalizedImage:
     Raises:
         InvalidRequestError: Если изображение пустое или его MIME не определён.
     """
+    if isinstance(image, NormalizedImage):
+        return image
     if isinstance(image, os.PathLike):
         return _load_image_path(Path(image))
     if isinstance(image, bytes):

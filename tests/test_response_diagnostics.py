@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from pydantic import BaseModel
 
-from chllm.exceptions import CHLLMError, ParsingError
+from chllm.exceptions import EmptyResponseError, ParsingError
 from chllm.orchestrator import Orchestrator
 from chllm.providers.google_genai import GoogleGenAIProvider
 from chllm.providers.router import OpenAIRouterProvider
@@ -31,10 +31,13 @@ async def test_router_empty_content_reports_finish_reason():
 
     provider = OpenAIRouterProvider(client=mock_client, is_blg=False)
 
-    with pytest.raises(CHLLMError) as exc_info:
+    with pytest.raises(EmptyResponseError) as exc_info:
         await provider.generate("Привет")
 
-    message = str(exc_info.value)
+    error = exc_info.value
+    assert error.finish_reason == "length"
+    assert error.content_length == 0
+    message = str(error)
     assert "finish_reason" in message and "length" in message, f"В ошибке пустого ответа нет finish_reason: {message!r}"
 
 
@@ -50,10 +53,13 @@ async def test_google_empty_response_reports_finish_reason():
 
     provider = GoogleGenAIProvider(client=mock_client)
 
-    with pytest.raises(CHLLMError) as exc_info:
+    with pytest.raises(EmptyResponseError) as exc_info:
         await provider.generate("Привет")
 
-    message = str(exc_info.value)
+    error = exc_info.value
+    assert error.finish_reason == "MAX_TOKENS"
+    assert error.content_length == 0
+    message = str(error)
     assert "MAX_TOKENS" in message, f"В ошибке пустого ответа нет finish_reason: {message!r}"
 
 

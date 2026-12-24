@@ -456,6 +456,9 @@ class GoogleGenAIProvider:
                     "SPII",
                     "IMAGE_SAFETY",
                     "RECITATION",
+                    "MODEL_ARMOR",
+                    "IMAGE_PROHIBITED_CONTENT",
+                    "IMAGE_RECITATION",
                 }
                 if finish_reason is not None and finish_reason.upper() in blocking_reasons:
                     raise ContentBlockedError(
@@ -590,7 +593,13 @@ class GoogleGenAIProvider:
                 sys_prompt = data.get("system_instruction") or data.get("system_prompt")
                 return await self._generate_from_messages(messages_data, system_instruction=sys_prompt)
             if "role" in data and "content" in data:
-                return await self._generate_from_messages([data])
+                sys_prompt = data.get("system_instruction") or data.get("system_prompt")
+                message_data = {
+                    key: value for key, value in data.items() if key not in ("system_instruction", "system_prompt")
+                }
+                return await self._generate_from_messages(
+                    [message_data], system_instruction=str(sys_prompt) if sys_prompt else None
+                )
             prompt = str(data.get("prompt") or data.get("content") or data)
             sys_prompt = data.get("system_instruction") or data.get("system_prompt")
             merged = self._merge_system_instruction(str(sys_prompt) if sys_prompt else None)

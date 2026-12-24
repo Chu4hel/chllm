@@ -11,13 +11,17 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from pydantic import BaseModel
 
 import chllm._fs as fs_module
 import chllm.metrics as metrics_module
 from chllm.exceptions import (
+    CHLLMError,
     ContentBlockedError,
     InvalidRequestError,
+    NoActiveKeysError,
     ProxyConnectionError,
+    QuotaExceededError,
     UnsupportedCapabilityError,
 )
 from chllm.metrics import TokenCounter
@@ -29,6 +33,7 @@ from chllm.providers.google_genai import GoogleGenAIProvider
 from chllm.providers.openai import OpenAICompatibleProvider
 from chllm.providers.pool import KeyPoolProvider, RotationStrategy
 from chllm.providers.router import OpenAIRouterProvider
+from chllm.summarizer import HierarchicalProcessor, MapReduceConfig
 
 # ---------------------------------------------------------------------------
 # _fs.atomic_write: короткий префикс временного файла и права 0600
@@ -515,3 +520,266 @@ def test_tiktoken_unknown_model_warns(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert counter.count("Hello world") == 2
     assert fake_logger.warning.called
+
+
+# ---------------------------------------------------------------------------
+# Третий раунд замечаний CodeRabbit (PR #5)
+# ---------------------------------------------------------------------------
+
+
+class _Product(BaseModel):
+    """Модель для проверки снимка изображений в execute_structured."""
+
+    title: str
+    price: float
+
+
+@pytest.mark.asyncio
+async def test_wrapped_connect_error_in_chain_maps_to_proxy_connection_error() -> None:
+    """Промежуточная причина httpx.ConnectError в цепочке APIConnectionError даёт ProxyConnectionError."""
+    httpx = pytest.importorskip("httpx")
+
+    class _FakeAPIConnectionError(Exception):
+        pass
+
+    req = httpx.Request("POST", "https://api.example.com/v1/chat/completions")
+    try:
+        try:
+            raise httpx.ConnectError("DNS lookup failed", request=req)
+        except httpx.ConnectError as exc:
+            raise _FakeAPIConnectionError("Connection error.") from exc
+    except _FakeAPIConnectionError as outer:
+        provider, create = _openai_mock()
+        create.side_effect = outer
+        with pytest.raises(ProxyConnectionError):
+            await provider.execute("Привет")
+
+
+@pytest.mark.asyncio
+async def test_http_reason_phrase_does_not_hide_daily_quota() -> None:
+    """Исключение от response.raise_for_status() с телом «daily quota» — QuotaExceededError."""
+    httpx = pytest.importorskip("httpx")
+    req = httpx.Request("POST", "https://api.example.com/v1/chat/completions")
+    resp = httpx.Response(429, text="daily quota exceeded per day", request=req)
+    with pytest.raises(httpx.HTTPStatusError) as err_info:
+        resp.raise_for_status()
+
+    provider, create = _openai_mock()
+    create.side_effect = err_info.value
+    with pytest.raises(QuotaExceededError):
+        await provider.execute("Привет")
+
+
+@pytest.mark.asyncio
+async def test_openai_rejects_images_on_direct_execute_when_vision_disabled() -> None:
+    """Прямой execute с image_url при supports_vision=False отклоняется UnsupportedCapabilityError."""
+    mock_client = MagicMock()
+    create = AsyncMock()
+    mock_client.chat.completions.create = create
+    provider = OpenAICompatibleProvider(client=mock_client, model="text-only", supports_vision=False)
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "опиши"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            ],
+        }
+    ]
+
+    for payload in (messages, {"messages": messages}, messages[0]):
+        with pytest.raises(UnsupportedCapabilityError):
+            await provider.execute(payload)
+    create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_router_rejects_images_when_vision_disabled() -> None:
+    """Роутер с supports_vision=False отклоняет image_url в messages."""
+    mock_client = MagicMock()
+    post = AsyncMock()
+    mock_client.post = post
+    provider = OpenAIRouterProvider(client=mock_client, is_blg=False, supports_vision=False)
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "опиши"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            ],
+        }
+    ]
+
+    with pytest.raises(UnsupportedCapabilityError):
+        await provider.generate(messages=messages)
+    with pytest.raises(UnsupportedCapabilityError):
+        await provider.execute(messages)
+    post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_google_timeout_estimation_counts_contents_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Таймаут оценивается по тексту contents, а не по пустому prompt."""
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.text = "ok"
+    mock_client.aio.models.generate_content = AsyncMock(return_value=mock_response)
+    provider = GoogleGenAIProvider(client=mock_client)
+    captured: list[int] = []
+
+    def fake_timeout(tokens: int) -> float:
+        captured.append(tokens)
+        return 1.0
+
+    monkeypatch.setattr(provider, "calculate_dynamic_timeout", fake_timeout)
+    contents = [types.SimpleNamespace(parts=[types.SimpleNamespace(text="x" * 24000)])]
+
+    assert await provider.generate(contents=contents) == "ok"
+    assert captured == [6000]
+
+    captured.clear()
+    assert await provider.generate(contents=contents, expected_output_tokens=42) == "ok"
+    assert captured == [42]
+
+
+@pytest.mark.asyncio
+async def test_google_rejects_native_content_with_image_when_vision_disabled() -> None:
+    """Native Content/Part с вложением-изображением отклоняется при supports_vision=False."""
+    google_types = pytest.importorskip("google.genai.types")
+    mock_client = MagicMock()
+    generate = AsyncMock()
+    mock_client.aio.models.generate_content = generate
+    provider = GoogleGenAIProvider(client=mock_client, supports_vision=False)
+    part = google_types.Part.from_bytes(data=b"\x89PNG\r\n\x1a\nfake", mime_type="image/png")
+    content = google_types.Content(role="user", parts=[part])
+
+    for payload in ([content], content):
+        with pytest.raises(UnsupportedCapabilityError):
+            await provider.execute(payload)
+    generate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_google_merges_instance_and_request_system_instruction() -> None:
+    """Инструкция экземпляра сохраняется вместе с инструкцией запроса."""
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.text = "ok"
+    generate = AsyncMock(return_value=mock_response)
+    mock_client.aio.models.generate_content = generate
+    provider = GoogleGenAIProvider(client=mock_client, system_instruction="базовая")
+
+    await provider.execute({"prompt": "вопрос", "system_instruction": "доп"})
+    assert generate.call_args.kwargs["config"].system_instruction == "базовая\n\nдоп"
+
+    await provider.execute([{"role": "system", "content": "из истории"}, {"role": "user", "content": "вопрос"}])
+    assert generate.call_args.kwargs["config"].system_instruction == "базовая\n\nиз истории"
+
+
+@pytest.mark.asyncio
+async def test_pool_vision_key_cooldown_keeps_no_active_keys_error() -> None:
+    """Когда vision-провайдер временно в cooldown, пул не выдаёт UnsupportedCapabilityError."""
+    png = b"\x89PNG\r\n\x1a\nfake"
+    vision = _PoolStubProvider("vision", supports_vision=True)
+    text = _PoolStubProvider("text", supports_vision=False)
+    pool = KeyPoolProvider.from_providers([vision, text], strategy=RotationStrategy.ROUND_ROBIN)
+    pool._keys[0].mark_rate_limited(600.0)
+
+    request = pool.pack_multimodal_prompt("Опиши", [png])
+    with pytest.raises(NoActiveKeysError):
+        await pool.execute(request)
+    assert vision.received == []
+    assert text.received == []
+
+
+@pytest.mark.asyncio
+async def test_pool_continues_after_nested_pool_rejects_vision() -> None:
+    """UnsupportedCapabilityError от вложенного пула не обрывает поиск vision-провайдера."""
+    png = b"\x89PNG\r\n\x1a\nfake"
+    text_only = _PoolStubProvider("textonly", supports_vision=False)
+    inner = KeyPoolProvider.from_providers([text_only])
+    vision = _PoolStubProvider("vision", supports_vision=True)
+    outer = KeyPoolProvider.from_providers([inner, vision], strategy=RotationStrategy.ROUND_ROBIN)
+
+    request = outer.pack_multimodal_prompt("Опиши", [png])
+    assert await outer.execute(request) == "vision:vision-packed:Опиши"
+    assert text_only.received == []
+    assert vision.received == ["vision-packed:Опиши"]
+
+
+@pytest.mark.asyncio
+async def test_pool_batch_support_reflects_last_selected_provider() -> None:
+    """supports_batch_lists пула отражает провайдера последней попытки."""
+    batch_provider = _PoolStubProvider("batch")
+    text_provider = _PoolStubProvider("text")
+    text_provider.supports_batch_lists = False  # type: ignore[attr-defined]
+    pool = KeyPoolProvider.from_providers([batch_provider, text_provider], strategy=RotationStrategy.ROUND_ROBIN)
+
+    assert await pool.execute("раз") == "batch:раз"
+    assert pool.supports_batch_lists is True
+    assert await pool.execute("два") == "text:два"
+    assert pool.supports_batch_lists is False
+
+
+@pytest.mark.asyncio
+async def test_execute_structured_snapshots_images_across_retries(tmp_path) -> None:
+    """Изображения снимаются один раз на весь цикл self-correction в execute_structured."""
+    original = b"\x89PNG\r\n\x1a\noriginal"
+    changed = b"\x89PNG\r\n\x1a\nchanged!"
+    image_path = tmp_path / "img.png"
+    image_path.write_bytes(original)
+    seen: list[bytes] = []
+
+    class _Provider:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def pack_single_prompt(self, prompt: str) -> str:
+            return prompt
+
+        def pack_multimodal_prompt(self, prompt: str, images: Sequence[object]) -> dict[str, object]:
+            imgs = normalize_images(images)  # type: ignore[arg-type]
+            seen.append(imgs[0].data)
+            return {"prompt": prompt, "images": [image.data for image in imgs]}
+
+        async def execute(self, data: object) -> str:
+            self.calls += 1
+            if self.calls == 1:
+                image_path.write_bytes(changed)
+                return '{"items": [{"title": "Broken"'
+            return '{"items": [{"title": "Pen", "price": 1.5}]}'
+
+    orchestrator = Orchestrator(_Provider())
+    result = await orchestrator.execute_structured("Prompt", _Product, images=[image_path], max_correction_retries=1)
+
+    assert len(result) == 1
+    assert result[0].title == "Pen"
+    assert seen == [original, original]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_on_chunk_error", [True, False])
+async def test_reduce_intermediate_error_respects_flag(
+    monkeypatch: pytest.MonkeyPatch, fail_on_chunk_error: bool
+) -> None:
+    """Отказ одной промежуточной группы Reduce не обрывает остальные при fail_on_chunk_error=False."""
+    provider = MagicMock()
+    provider.pack_single_prompt = lambda p: p
+    orchestrator = Orchestrator(provider)
+    config = MapReduceConfig(chunk_size=10, overlap_tokens=0, fail_on_chunk_error=fail_on_chunk_error)
+    processor = HierarchicalProcessor(orchestrator, config=config)
+    calls = {"n": 0}
+
+    async def execute_single(prompt: str) -> str:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("boom")
+        return "summary"
+
+    monkeypatch.setattr(orchestrator, "execute_single", AsyncMock(side_effect=execute_single))
+
+    if fail_on_chunk_error:
+        with pytest.raises(CHLLMError):
+            await processor._hierarchical_reduce(["A" * 500, "B" * 500])
+    else:
+        assert await processor._hierarchical_reduce(["A" * 500, "B" * 500]) == "summary"

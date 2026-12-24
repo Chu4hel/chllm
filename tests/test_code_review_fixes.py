@@ -137,6 +137,19 @@ def test_normalize_image_long_base64_does_not_fail_on_path_check() -> None:
     assert image.data == raw
 
 
+def test_normalize_image_decodes_percent_encoded_data_url() -> None:
+    """Percent-encoding (например, %3D) в base64-части data URL декодируется."""
+    raw = b"\x89PNG\r\n\x1a\nfake image bytesX"
+    encoded = base64.b64encode(raw).decode("ascii")
+    assert "=" in encoded
+    data_url = "data:image/png;base64," + encoded.replace("=", "%3D")
+
+    image = normalize_image(data_url)
+
+    assert image.mime_type == "image/png"
+    assert image.data == raw
+
+
 # ---------------------------------------------------------------------------
 # Gemini: сообщения с ролью system уходят в system_instruction
 # ---------------------------------------------------------------------------
@@ -1092,6 +1105,23 @@ def test_model_supports_vision_supports_flash_aliases() -> None:
     """Официальные alias Flash и Flash-Lite считаются vision-моделями."""
     assert model_supports_vision("gemini-flash-latest") is True
     assert model_supports_vision("gemini-flash-lite-latest") is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("system_key", ["system_instruction", "system_prompt"])
+async def test_router_single_message_preserves_system_instruction(system_key: str) -> None:
+    """Одиночное сообщение с system_instruction/system_prompt передаёт инструкцию отдельно."""
+    provider, post = _router_mock()
+
+    result = await provider.execute({"role": "user", "content": "Вопрос", system_key: "Верни JSON"})
+
+    assert result == "ok"
+    messages = post.call_args.kwargs["json"]["messages"]
+    assert messages == [
+        {"role": "system", "content": "Верни JSON"},
+        {"role": "user", "content": "Вопрос"},
+    ]
+    assert system_key not in messages[1]
 
 
 def test_model_supports_vision_supports_robotics_er_2() -> None:

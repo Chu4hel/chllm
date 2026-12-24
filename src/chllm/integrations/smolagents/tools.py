@@ -2,7 +2,6 @@
 
 import asyncio
 import inspect
-import threading
 from collections.abc import Callable, Coroutine
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -12,6 +11,7 @@ else:
     Tool = Any
 
 from ..._logging import setup_logger
+from ._coroutines import run_coroutine_sync
 
 logger = setup_logger("chllm.integrations.smolagents.tools")
 
@@ -42,51 +42,6 @@ class BaseSmolToolAdapter:
         """
         fut = asyncio.run_coroutine_threadsafe(coro, loop)
         return fut.result(timeout=timeout)
-
-
-def _submit_coroutine(
-    coro: "Coroutine[Any, Any, Any]",
-    loop: asyncio.AbstractEventLoop | None,
-) -> Any:
-    """Выполняет корутину и возвращает результат, безопасно для Python 3.11–3.15."""
-    target_loop = loop
-    if target_loop is None or target_loop.is_closed():
-        try:
-            target_loop = asyncio.get_running_loop()
-        except RuntimeError:
-            target_loop = None
-
-    running_in_current = False
-    try:
-        if asyncio.get_running_loop() is target_loop:
-            running_in_current = True
-    except RuntimeError:
-        running_in_current = False
-
-    if running_in_current:
-        result: dict[str, Any] = {}
-
-        def _worker() -> None:
-            new_loop = asyncio.new_event_loop()
-            try:
-                result["value"] = new_loop.run_until_complete(coro)
-            except BaseException as exc:
-                result["exc"] = exc
-            finally:
-                new_loop.close()
-
-        worker_thread = threading.Thread(target=_worker, daemon=True)
-        worker_thread.start()
-        worker_thread.join()
-        if "exc" in result:
-            raise result["exc"]
-        return result["value"]
-
-    if target_loop is not None:
-        fut = asyncio.run_coroutine_threadsafe(coro, target_loop)
-        return fut.result()
-
-    return asyncio.run(coro)
 
 
 def agent_tool(
@@ -156,7 +111,7 @@ def agent_tool(
         def _forward(self: Any, *args: Any, **kwargs: Any) -> Any:
             if is_async:
                 coro = self._func(*args, **kwargs)
-                return _submit_coroutine(coro, self._loop)
+                return run_coroutine_sync(coro, self._loop)
             return self._func(*args, **kwargs)
 
         _AgentTool.forward = _forward

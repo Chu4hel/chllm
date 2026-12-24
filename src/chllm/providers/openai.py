@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
+from ..exceptions import InvalidRequestError
 from ..multimodal import ImageInput, build_openai_multimodal_messages
 
 
@@ -41,19 +42,50 @@ class OpenAICompatibleProvider:
     async def execute(self, data: object) -> str:
         """Выполняет запрос к OpenAI-совместимому API.
 
+        Поддерживаемые формы ``data`` совпадают с семантикой остальных провайдеров:
+
+        - ``str`` — одиночное пользовательское сообщение;
+        - ``list[str]`` — строки, склеиваются через ``"\\n"`` в одно сообщение;
+        - ``list[dict]`` — готовый список сообщений Chat API;
+        - ``dict`` с ``messages`` и опциональными ``system_instruction``/``system_prompt``;
+        - ``dict`` с ``role`` и ``content`` — одно сообщение;
+        - ``dict`` с ``prompt``/``content`` и опциональными ``system_instruction``/``system_prompt``;
+        - прочие объекты — преобразуются в строку пользовательского сообщения.
+
         Args:
-            data: Строка, список сообщений или словарь с ключом 'messages'.
+            data: Данные запроса в одной из поддерживаемых форм.
 
         Returns:
             Текстовое содержимое первого ответа модели.
+
+        Raises:
+            InvalidRequestError: Если список содержит элементы неподдерживаемых типов.
         """
         messages: list[dict[str, Any]]
         if isinstance(data, str):
             messages = [{"role": "user", "content": data}]
         elif isinstance(data, list):
-            messages = data
-        elif isinstance(data, dict) and "messages" in data:
-            messages = data["messages"]
+            if not data:
+                messages = [{"role": "user", "content": ""}]
+            elif all(isinstance(item, dict) for item in data):
+                messages = data
+            elif all(isinstance(item, str) for item in data):
+                messages = [{"role": "user", "content": "\n".join(data)}]
+            else:
+                raise InvalidRequestError("Список данных должен состоять только из строк или словарей сообщений.")
+        elif isinstance(data, dict):
+            if isinstance(data.get("messages"), list):
+                sys_prompt = data.get("system_instruction") or data.get("system_prompt")
+                prepared: list[dict[str, Any]] = [{"role": "system", "content": str(sys_prompt)}] if sys_prompt else []
+                prepared.extend(data["messages"])
+                messages = prepared
+            elif "role" in data and "content" in data:
+                messages = [data]
+            else:
+                prompt = str(data.get("prompt") or data.get("content") or data)
+                sys_prompt = data.get("system_instruction") or data.get("system_prompt")
+                messages = [{"role": "system", "content": str(sys_prompt)}] if sys_prompt else []
+                messages.append({"role": "user", "content": prompt})
         else:
             messages = [{"role": "user", "content": str(data)}]
 

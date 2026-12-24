@@ -15,6 +15,7 @@ from ..exceptions import (
     CHLLMError,
     ContentBlockedError,
     EmptyResponseError,
+    InvalidRequestError,
     LocationUnsupportedError,
     ProxyConnectionError,
     QuotaExceededError,
@@ -22,6 +23,7 @@ from ..exceptions import (
     ServiceUnavailableError,
 )
 from ..multimodal import ImageInput, build_gemini_content, build_gemini_contents_from_messages, coerce_gemini_contents
+from .google_capabilities import model_supports_thinking, model_supports_vision
 
 
 def _get_gemini_finish_reason(response: Any) -> str | None:
@@ -88,39 +90,6 @@ def _build_gemini_raw_fragment(response: Any) -> str | None:
         if isinstance(block_reason_message, str) and block_reason_message:
             parts.append(f"block_reason_message={block_reason_message[:200]}")
     return "; ".join(parts)[:500] if parts else None
-
-
-def model_supports_thinking(model_name: str) -> bool:
-    """Проверяет, поддерживает ли модель управление параметрами thinking.
-
-    Args:
-        model_name: Имя модели Gemini.
-
-    Returns:
-        True, если модель поддерживает thinking, иначе False.
-    """
-    if not model_name:
-        return False
-    name = model_name.lower()
-    return "thinking" in name or "2.5" in name or "3." in name or "gemini-3" in name
-
-
-def model_supports_vision(model_name: str) -> bool:
-    """Проверяет, относится ли модель Gemini к семействам с поддержкой изображений.
-
-    Args:
-        model_name: Имя модели Gemini.
-
-    Returns:
-        True для известных мультимодальных семейств Gemini, иначе False.
-    """
-    if not model_name:
-        return False
-    name = model_name.lower()
-    excluded = ("embedding", "aqa", "imagen", "veo", "lyria")
-    if any(token in name for token in excluded):
-        return False
-    return name.startswith(("gemini-1.5", "gemini-2", "gemini-3", "gemini-exp"))
 
 
 class GeminiThinkingConfig(BaseModel):
@@ -621,17 +590,24 @@ class GoogleGenAIProvider:
         if isinstance(data, str):
             return await self.generate(data)
         if isinstance(data, list):
-            if data and all(isinstance(item, str) for item in data):
+            if not data:
+                return await self.generate("")
+            if all(isinstance(item, str) for item in data):
                 return await self.generate("\n".join(data))
-            if data and all(isinstance(item, dict) and "role" in item for item in data):
+            if all(isinstance(item, dict) for item in data):
                 return await self.generate(contents=build_gemini_contents_from_messages(data))
             coerced_list = coerce_gemini_contents(data)
             if coerced_list is not None:
                 return await self.generate(contents=coerced_list)
-            return await self.generate("\n".join(str(item) for item in data))
+            raise InvalidRequestError(
+                "Список данных должен состоять только из строк, словарей сообщений или Content/Part Gemini."
+            )
         if isinstance(data, dict):
             if isinstance(data.get("messages"), list):
-                return await self.generate(contents=build_gemini_contents_from_messages(data["messages"]))
+                sys_prompt = data.get("system_instruction") or data.get("system_prompt")
+                prepared: list[dict[str, Any]] = [{"role": "system", "content": str(sys_prompt)}] if sys_prompt else []
+                prepared.extend(data["messages"])
+                return await self.generate(contents=build_gemini_contents_from_messages(prepared))
             if "role" in data and "content" in data:
                 return await self.generate(contents=build_gemini_contents_from_messages([data]))
             prompt = str(data.get("prompt") or data.get("content") or data)

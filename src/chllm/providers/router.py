@@ -19,6 +19,7 @@ from ..exceptions import (
     CHLLMError,
     ContentBlockedError,
     EmptyResponseError,
+    InvalidRequestError,
     LocationUnsupportedError,
     ProxyConnectionError,
     QuotaExceededError,
@@ -517,10 +518,13 @@ class OpenAIRouterProvider:
         if isinstance(data, str):
             return await self.generate(data)
         if isinstance(data, list):
-            if data and all(isinstance(item, dict) for item in data):
+            if not data:
+                return await self.generate("")
+            if all(isinstance(item, dict) for item in data):
                 return await self.generate(messages=data)
-            prompt = "\n".join(str(item) for item in data)
-            return await self.generate(prompt)
+            if all(isinstance(item, str) for item in data):
+                return await self.generate("\n".join(data))
+            raise InvalidRequestError("Список данных должен состоять только из строк или словарей сообщений.")
         if isinstance(data, dict):
             if isinstance(data.get("messages"), list):
                 sys_prompt = data.get("system_instruction") or data.get("system_prompt")

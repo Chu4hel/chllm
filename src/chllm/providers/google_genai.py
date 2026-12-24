@@ -489,11 +489,18 @@ class GoogleGenAIProvider:
         if messages_contain_images(messages):
             raise UnsupportedCapabilityError(f"Модель '{self.model}' не поддерживает vision/изображения")
 
+    @staticmethod
+    def _field(obj: Any, key: str) -> Any:
+        """Читает поле объекта или словаря (Content/Part или их словарная форма)."""
+        if isinstance(obj, Mapping):
+            return obj.get(key)
+        return getattr(obj, key, None)
+
     def _ensure_native_vision_supported(self, value: Any) -> None:
-        """Проверяет native Content/Part на вложения-изображения при ``supports_vision=False``.
+        """Проверяет Content/Part (и их Mapping-формы) на изображения при ``supports_vision=False``.
 
         Args:
-            value: Content, Part или список таковых.
+            value: Content, Part, словарь или список таковых.
 
         Raises:
             UnsupportedCapabilityError: Если найден image-фрагмент при запрете vision.
@@ -502,11 +509,13 @@ class GoogleGenAIProvider:
             return
         items = value if isinstance(value, list) else [value]
         for item in items:
-            parts = getattr(item, "parts", None) or [item]
+            parts = self._field(item, "parts") or [item]
             for part in parts:
                 for blob_attr in ("inline_data", "file_data"):
-                    blob = getattr(part, blob_attr, None)
-                    mime = getattr(blob, "mime_type", None) or ""
+                    blob = self._field(part, blob_attr)
+                    if blob is None:
+                        continue
+                    mime = self._field(blob, "mime_type") or ""
                     if isinstance(mime, str) and mime.startswith("image/"):
                         raise UnsupportedCapabilityError(f"Модель '{self.model}' не поддерживает vision/изображения")
 

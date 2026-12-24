@@ -4,17 +4,26 @@ from __future__ import annotations
 
 
 def _normalize_model_name(model_name: str) -> str:
-    """Приводит имя модели к нижнему регистру и убирает ресурсный префикс ``models/``.
+    """Приводит имя модели к нижнему регистру и убирает ресурсные префиксы Google.
+
+    Поддерживает имена вида ``models/gemini-2.5-flash``, ресурсные имена Vertex AI
+    ``publishers/google/models/gemini-2.5-flash`` (в том числе с полным путём
+    ``projects/.../locations/.../publishers/google/models/...``) и сокращение
+    ``google/gemini-2.5-flash``.
 
     Args:
-        model_name: Имя модели Gemini (например, 'models/gemini-2.5-flash').
+        model_name: Имя модели Gemini.
 
     Returns:
         Нормализованное имя модели.
     """
     name = model_name.strip().lower()
-    if name.startswith("models/"):
+    if "/models/" in name:
+        name = name.rsplit("/models/", 1)[-1]
+    elif name.startswith("models/"):
         name = name[len("models/") :]
+    elif name.startswith("google/"):
+        name = name[len("google/") :]
     return name
 
 

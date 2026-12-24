@@ -379,7 +379,6 @@ class KeyPoolProvider:
                 raise
 
             attempted_keys.add(key_item.key)
-            self._last_batch_support = getattr(provider, "supports_batch_lists", True) is not False
 
             if multimodal and not self._supports_multimodal(provider):
                 saw_unsupported = True
@@ -440,6 +439,11 @@ class KeyPoolProvider:
             except Exception:
                 # Ошибки, не связанные с ключом (например, ContentBlockedError), пробрасываем без ротации
                 raise
+
+            finally:
+                # Вложенный пул меняет supports_batch_lists внутри execute, поэтому
+                # считываем актуальное значение после попытки (в том числе с ошибкой).
+                self._last_batch_support = getattr(provider, "supports_batch_lists", True) is not False
 
         if last_error is not None:
             raise last_error

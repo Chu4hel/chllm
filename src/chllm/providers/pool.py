@@ -161,12 +161,17 @@ class KeyItem(BaseModel):
         self.status_message = message
 
     def mark_success(self) -> None:
-        """Фиксирует успешный вызов ключа и сбрасывает счетчик ошибок."""
-        self.status = KeyStatus.ACTIVE
-        self.failure_count = 0
+        """Фиксирует успешный вызов ключа.
+
+        Сбрасывает счётчик ошибок только для активного ключа: успех запроса,
+        запущенного до решения о паузе или блокировке, не должен возвращать
+        ключ в ACTIVE до истечения установленной паузы.
+        """
+        if self.status == KeyStatus.ACTIVE:
+            self.failure_count = 0
+            self.status_message = ""
         self.success_count += 1
         self.last_used_at = time.time()
-        self.status_message = ""
 
 
 class KeyPoolProvider:

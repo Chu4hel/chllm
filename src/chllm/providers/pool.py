@@ -13,40 +13,77 @@ from pydantic import BaseModel
 from .._logging import setup_logger
 from ..exceptions import (
     AuthenticationError,
+    InvalidRequestError,
     NoActiveKeysError,
     ProxyConnectionError,
     QuotaExceededError,
     RateLimitError,
     UnsupportedCapabilityError,
 )
-from ..multimodal import ImageInput, MultimodalRequest, messages_contain_images, normalize_images
+from ..multimodal import ImageInput, MultimodalRequest, messages_contain_images, normalize_image
 from ..orchestrator import LLMProvider
+
+
+def _field(obj: object, key: str) -> object:
+    """Читает поле объекта или словаря."""
+    if isinstance(obj, Mapping):
+        return obj.get(key)
+    return getattr(obj, key, None)
+
+
+def _part_has_image(part: object) -> bool:
+    """Проверяет inline_data/file_data части (объект или Mapping) на MIME ``image/*``."""
+    for attr in ("inline_data", "file_data"):
+        blob = _field(part, attr)
+        if blob is None:
+            continue
+        mime = _field(blob, "mime_type")
+        if isinstance(mime, str) and mime.startswith("image/"):
+            return True
+    return False
+
+
+def _content_has_image(item: object) -> bool:
+    """Проверяет один элемент запроса (сообщение или Content/Part) на изображения."""
+    if isinstance(item, Mapping):
+        messages = item.get("messages")
+        if isinstance(messages, list):
+            if not all(isinstance(message, Mapping) for message in messages):
+                raise InvalidRequestError("Список messages должен состоять только из словарей сообщений.")
+            return messages_contain_images(messages)
+        parts = item.get("parts")
+        if isinstance(parts, list):
+            return any(_part_has_image(part) for part in parts)
+        if "content" in item:
+            return messages_contain_images([item])
+        return _part_has_image(item)
+    parts_attr = getattr(item, "parts", None)
+    if isinstance(parts_attr, (list, tuple)):
+        return any(_part_has_image(part) for part in parts_attr)
+    return _part_has_image(item)
 
 
 def _data_contains_images(data: object) -> bool:
     """Проверяет, содержит ли запрос изображения.
 
     Учитывает отложенный ``MultimodalRequest``, список сообщений Chat API,
-    словарь с ``messages`` и одиночное сообщение.
+    словарь с ``messages``, одиночное сообщение и нативный контент Gemini
+    (``inline_data``/``file_data`` с MIME ``image/*``).
 
     Args:
         data: Данные запроса.
 
     Returns:
         True, если в запросе есть изображения.
+
+    Raises:
+        InvalidRequestError: Если список messages содержит не словари сообщений.
     """
     if isinstance(data, MultimodalRequest):
         return True
-    if isinstance(data, Mapping):
-        messages = data.get("messages")
-        if isinstance(messages, list):
-            return messages_contain_images(messages)
-        if "content" in data:
-            return messages_contain_images([data])
-        return False
-    if isinstance(data, list) and data and all(isinstance(item, Mapping) for item in data):
-        return messages_contain_images(data)
-    return False
+    if isinstance(data, list):
+        return any(_content_has_image(item) for item in data)
+    return _content_has_image(data)
 
 
 class KeyStatus(StrEnum):
@@ -305,17 +342,24 @@ class KeyPoolProvider:
             return chosen, provider
 
     @staticmethod
-    def _supports_multimodal(provider: LLMProvider) -> bool:
+    def _supports_multimodal(provider: LLMProvider, *, require_packer: bool = True) -> bool:
         """Проверяет, пригоден ли провайдер для мультимодального запроса.
 
         Args:
             provider: Проверяемый провайдер.
+            require_packer: Нужна ли упаковка изображений (для ``MultimodalRequest``).
+                Для готовых сообщений с изображениями достаточно, чтобы провайдер
+                не запрещал vision.
 
         Returns:
-            True, если провайдер умеет упаковывать изображения и не запрещает их.
+            True, если провайдер может обработать запрос с изображениями.
         """
+        if getattr(provider, "supports_vision", None) is False:
+            return False
+        if not require_packer:
+            return True
         packer = getattr(type(provider), "pack_multimodal_prompt", None)
-        return callable(packer) and getattr(provider, "supports_vision", None) is not False
+        return callable(packer)
 
     @staticmethod
     def _pack_for_provider(provider: LLMProvider, request: MultimodalRequest) -> object:
@@ -338,12 +382,9 @@ class KeyPoolProvider:
             )
         return packer(provider, request.prompt, request.images)
 
-    def _has_multimodal_candidates(self) -> bool:
-        """Проверяет наличие в пуле vision-провайдеров независимо от доступности ключей.
-
-        Returns:
-            True, если хотя бы у одного провайдера пула есть vision-возможности.
-        """
+    def _known_providers(self) -> list[LLMProvider]:
+        """Возвращает известных провайдеров пула (с фабрикой — создаёт при необходимости)."""
+        providers: list[LLMProvider] = []
         for item in self._keys:
             provider = self._provider_map.get(item.key)
             if provider is None and self._provider_factory is not None:
@@ -351,9 +392,35 @@ class KeyPoolProvider:
                     provider = self._get_provider_for_key(item.key)
                 except Exception:
                     continue
-            if provider is not None and self._supports_multimodal(provider):
-                return True
-        return False
+            if provider is not None:
+                providers.append(provider)
+        return providers
+
+    @property
+    def supports_vision(self) -> bool:
+        """Есть ли в пуле провайдер, не запрещающий изображения.
+
+        Возвращает False только если у всех провайдеров пула явно отключён vision
+        (или провайдеров нет). Позволяет оркестратору отклонить запрос до чтения
+        файлов изображений.
+        """
+        providers = self._known_providers()
+        if not providers:
+            return False
+        return any(self._supports_multimodal(provider, require_packer=False) for provider in providers)
+
+    def _has_multimodal_candidates(self, *, require_packer: bool = True) -> bool:
+        """Проверяет наличие в пуле vision-провайдеров независимо от доступности ключей.
+
+        Args:
+            require_packer: Требовать ли метод упаковки изображений.
+
+        Returns:
+            True, если хотя бы у одного провайдера пула есть vision-возможности.
+        """
+        return any(
+            self._supports_multimodal(provider, require_packer=require_packer) for provider in self._known_providers()
+        )
 
     @property
     def supports_batch_lists(self) -> bool:
@@ -390,6 +457,7 @@ class KeyPoolProvider:
         """
         attempted_keys: set[str] = set()
         last_error: Exception | None = None
+        is_deferred = isinstance(data, MultimodalRequest)
         contains_images = _data_contains_images(data)
         saw_unsupported = False
 
@@ -399,7 +467,7 @@ class KeyPoolProvider:
             except NoActiveKeysError as e:
                 if last_error is not None:
                     raise last_error from e
-                if saw_unsupported and not self._has_multimodal_candidates():
+                if saw_unsupported and not self._has_multimodal_candidates(require_packer=is_deferred):
                     raise UnsupportedCapabilityError(
                         "Пул не содержит провайдеров с поддержкой vision/изображений"
                     ) from e
@@ -407,7 +475,7 @@ class KeyPoolProvider:
 
             attempted_keys.add(key_item.key)
 
-            if contains_images and not self._supports_multimodal(provider):
+            if contains_images and not self._supports_multimodal(provider, require_packer=is_deferred):
                 saw_unsupported = True
                 self.logger.info(
                     "Провайдер %s не поддерживает vision/изображения; пропуск для мультимодального запроса.",
@@ -420,6 +488,16 @@ class KeyPoolProvider:
                 result = await provider.execute(request_data)
                 key_item.mark_success()
                 return result
+
+            except NoActiveKeysError as err:
+                # Вложенный пул не смог подобрать активный ключ: не исчерпываем
+                # текущий ключ, а пробуем следующий кандидат.
+                last_error = err
+                self.logger.warning(
+                    "Провайдер %s не смог выполнить запрос (нет активных ключей): %s. Пробуем следующий ключ.",
+                    type(provider).__name__,
+                    err,
+                )
 
             except RateLimitError as err:
                 last_error = err
@@ -503,7 +581,8 @@ class KeyPoolProvider:
         Пул ключей выбирает исполнителя во время ``execute``, поэтому изображения
         упаковываются под фактически выбранного провайдера, а не под первого в пуле.
         Изображения заранее нормализуются в неизменяемые байты, чтобы при ротации
-        не перечитывать файл по пути.
+        не перечитывать файл по пути. Нестандартные элементы, которые не удалось
+        нормализовать, сохраняются как есть для пользовательского упаковщика.
 
         Args:
             prompt: Текст промпта.
@@ -512,8 +591,13 @@ class KeyPoolProvider:
         Returns:
             Обёртка MultimodalRequest со снимком prompt и images.
         """
-        snapshot = tuple(normalize_images(images))
-        return MultimodalRequest(prompt=prompt, images=snapshot)
+        snapshot: list[ImageInput] = []
+        for image in images:
+            try:
+                snapshot.append(normalize_image(image))
+            except InvalidRequestError:
+                snapshot.append(image)
+        return MultimodalRequest(prompt=prompt, images=tuple(snapshot))
 
     def get_status_summary(self) -> dict[str, Any]:
         """Возвращает сводку по состоянию всех ключей в пуле.

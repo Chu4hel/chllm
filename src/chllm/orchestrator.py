@@ -291,6 +291,13 @@ class Orchestrator:
         current_prompt = prompt
         last_response_text = ""
         if images:
+            # Сначала проверяем возможность провайдера, чтобы не читать изображения
+            # для провайдеров с supports_vision=False.
+            packer = getattr(type(self._provider), "pack_multimodal_prompt", None)
+            if not callable(packer) or getattr(self._provider, "supports_vision", None) is False:
+                raise UnsupportedCapabilityError(
+                    f"Провайдер '{type(self._provider).__name__}' не поддерживает vision/изображения"
+                )
             # Снимок изображений на весь цикл самоисправления: файлы читаются один раз.
             # Каждый элемент нормализуется отдельно, чтобы нестандартное изображение
             # (которое может интерпретировать сам провайдер) не отменяло снимок остальных.

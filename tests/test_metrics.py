@@ -90,12 +90,14 @@ def test_tiktoken_counter():
         "try:\n"
         "    from chllm.metrics import TokenCounter\n"
         "    counter = TokenCounter(strategy='tiktoken', model='gpt-4')\n"
-        "    if counter._get_tiktoken_encoding() is None:\n"
-        "        print('UNAVAILABLE')\n"
-        "        sys.exit(0)\n"
-        "    print(f'VALUE={counter.count(\"Hello world\")}')\n"
+        "    encoding = counter._get_tiktoken_encoding()\n"
         "except Exception as exc:\n"
         "    print(f'UNAVAILABLE: {type(exc).__name__}: {exc}')\n"
+        "    sys.exit(0)\n"
+        "if encoding is None:\n"
+        "    print('UNAVAILABLE')\n"
+        "    sys.exit(0)\n"
+        "print(f'VALUE={counter.count(\"Hello world\")}')\n"
     )
     env = os.environ.copy()
     src_dir = str(Path(__file__).resolve().parents[1] / "src")

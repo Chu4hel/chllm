@@ -941,11 +941,27 @@ def test_generic_quota_exceeded_with_minute_limit_stays_rate_limit_error() -> No
 
 
 @pytest.mark.asyncio
-async def test_pool_rejects_non_mapping_messages_before_image_scan() -> None:
-    """Несловарный элемент messages даёт InvalidRequestError, а не AttributeError."""
-    pool = KeyPoolProvider.from_providers([_PoolStubProvider("text")])
+async def test_pool_handles_non_mapping_messages_without_attribute_error() -> None:
+    """Несловарный элемент messages не роняет пул и передаётся пользовательскому провайдеру как есть."""
+    provider = _PoolStubProvider("text")
+    pool = KeyPoolProvider.from_providers([provider])
+    payload = {"messages": [{"role": "user", "content": "x"}, "y"]}
+
+    result = await pool.execute(payload)
+
+    assert result == f"text:{payload}"
+    assert provider.received == [payload]
+
+
+@pytest.mark.asyncio
+async def test_pool_preserves_invalid_request_error_for_bad_messages() -> None:
+    """Для OpenAI-провайдера некорректные messages по-прежнему дают InvalidRequestError."""
+    provider, create = _openai_mock()
+    pool = KeyPoolProvider.from_providers([provider])
+
     with pytest.raises(InvalidRequestError):
         await pool.execute({"messages": [{"role": "user", "content": "x"}, "y"]})
+    create.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1076,6 +1092,113 @@ def test_model_supports_vision_supports_flash_aliases() -> None:
     """Официальные alias Flash и Flash-Lite считаются vision-моделями."""
     assert model_supports_vision("gemini-flash-latest") is True
     assert model_supports_vision("gemini-flash-lite-latest") is True
+
+
+def test_model_supports_vision_supports_robotics_er_2() -> None:
+    """gemini-robotics-er-2-preview поддерживает изображения."""
+    assert model_supports_vision("gemini-robotics-er-2-preview") is True
+
+
+@pytest.mark.parametrize("exc_name", ["WriteError", "CloseError"])
+def test_httpx_network_error_subclasses_map_to_proxy_connection_error(exc_name: str) -> None:
+    """WriteError/CloseError через предка httpx.NetworkError классифицируются как сетевые."""
+    httpx = pytest.importorskip("httpx")
+    exc_cls = getattr(httpx, exc_name)
+    req = httpx.Request("POST", "https://api.example.com/v1/chat/completions")
+
+    with pytest.raises(ProxyConnectionError):
+        handle_openai_api_error(exc_cls("network failure", request=req))
+
+
+@pytest.mark.asyncio
+async def test_google_generate_rejects_camelcase_dict_contents_image() -> None:
+    """camelCase-ключи inlineData/mimeType в словарных contents отклоняются без vision."""
+    mock_client = MagicMock()
+    generate = AsyncMock()
+    mock_client.aio.models.generate_content = generate
+    provider = GoogleGenAIProvider(client=mock_client, supports_vision=False)
+    contents = {
+        "role": "user",
+        "parts": [{"inlineData": {"mimeType": "image/png", "data": b"\x89PNG\r\n\x1a\nfake"}}],
+    }
+
+    with pytest.raises(UnsupportedCapabilityError):
+        await provider.generate(contents=contents)
+    generate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_router_rejects_images_in_tuple_extra_payload_when_vision_disabled() -> None:
+    """Кортеж сообщений в extra_payload также проверяется на изображения."""
+    mock_client = MagicMock()
+    post = AsyncMock()
+    mock_client.post = post
+    messages = (
+        {
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}],
+        },
+    )
+    provider = OpenAIRouterProvider(
+        client=mock_client,
+        is_blg=False,
+        supports_vision=False,
+        extra_payload={"messages": messages},
+    )
+
+    with pytest.raises(UnsupportedCapabilityError):
+        await provider.generate("привет")
+    post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_pool_without_packer_rejected_before_reading_images(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Пул только из GenericCallableProvider отклоняет images до чтения файлов."""
+    import chllm.orchestrator as orchestrator_module
+
+    calls = {"n": 0}
+
+    def fail_normalize(image: object) -> object:
+        calls["n"] += 1
+        raise OSError("unreadable image")
+
+    monkeypatch.setattr(orchestrator_module, "normalize_image", fail_normalize)
+
+    async def call(data: object) -> str:
+        return "ok"
+
+    pool = KeyPoolProvider.from_providers([GenericCallableProvider(call)])
+    orchestrator = Orchestrator(pool)
+
+    with pytest.raises(UnsupportedCapabilityError):
+        await orchestrator.execute_single("Опиши", images=["missing.png"])
+    with pytest.raises(UnsupportedCapabilityError):
+        await orchestrator.execute_structured("Опиши", _Product, images=["missing.png"])
+    assert calls["n"] == 0
+
+
+def test_403_moderation_maps_to_content_blocked() -> None:
+    """403 с признаками модерации классифицируется как ContentBlockedError, а не авторизация."""
+    err = _status_exception(403, "content_filter triggered", {})
+    with pytest.raises(ContentBlockedError):
+        handle_openai_api_error(err)
+
+
+def test_403_forbidden_stays_authentication_error() -> None:
+    """403 без признаков модерации остаётся AuthenticationError."""
+    err = _status_exception(403, "Forbidden", {})
+    with pytest.raises(AuthenticationError):
+        handle_openai_api_error(err)
+
+
+def test_unauthorized_text_with_other_status_not_auth_error() -> None:
+    """Текст unauthorized при другом HTTP-статусе не приводит к блокировке ключа."""
+    err = _status_exception(400, "unauthorized token mentioned in prompt", {})
+    with pytest.raises(CHLLMError) as exc_info:
+        handle_openai_api_error(err)
+    assert not isinstance(exc_info.value, AuthenticationError)
 
 
 # ---------------------------------------------------------------------------

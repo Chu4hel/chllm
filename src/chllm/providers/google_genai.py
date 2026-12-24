@@ -376,6 +376,10 @@ class GoogleGenAIProvider:
         Returns:
             Сгенерированный текст ответа модели.
         """
+        # 0. Проверка изображений в contents до обращения к SDK (включая повтор без thinking)
+        if contents is not None:
+            self._ensure_native_vision_supported(contents)
+
         # 1. Определение параметров thinking
         supports_thinking = model_supports_thinking(self.model)
         eff_level = thinking_level

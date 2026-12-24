@@ -45,7 +45,9 @@ def model_supports_vision(model_name: str) -> bool:
     if not model_name:
         return False
     name = _normalize_model_name(model_name)
-    excluded = ("embedding", "aqa", "imagen", "veo", "lyria")
+    # TTS-варианты (например, gemini-2.5-flash-preview-tts) принимают только
+    # текст, хотя используют общий префикс мультимодальных семейств.
+    excluded = ("embedding", "aqa", "imagen", "veo", "lyria", "tts")
     if any(token in name for token in excluded):
         return False
     return name.startswith(("gemini-1.5", "gemini-2", "gemini-3", "gemini-exp"))

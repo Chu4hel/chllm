@@ -115,6 +115,7 @@ class TokenCounter:
         self._model = model
         self._encoding: Any | None = None
         self._encoding_loaded = False
+        self._encoding_lock = threading.Lock()
 
         # Константы по умолчанию (символов на токен)
         default_ratios = {"en": 2.5, "ru": 2.5, "default": 3.5}
@@ -186,8 +187,21 @@ class TokenCounter:
         """
         if self._encoding_loaded:
             return self._encoding
-        self._encoding_loaded = True
+        with self._encoding_lock:
+            if self._encoding_loaded:
+                return self._encoding
+            try:
+                self._encoding = self._load_tiktoken_encoding()
+            finally:
+                self._encoding_loaded = True
+            return self._encoding
 
+    def _load_tiktoken_encoding(self) -> Any | None:
+        """Загружает кодировку tiktoken (вызывается под блокировкой экземпляра).
+
+        Returns:
+            Объект Encoding или None, если загрузка не удалась.
+        """
         try:
             import tiktoken
         except ImportError:

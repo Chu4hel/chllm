@@ -191,3 +191,28 @@ async def test_openai_sdk_style_status_code_error():
     provider = _make_provider(side_effect=_FakeAPIStatusError("Rate limit reached"))
     with pytest.raises(RateLimitError):
         await provider.execute("Привет")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [ConnectionError, BrokenPipeError, ConnectionAbortedError])
+async def test_builtin_connection_error_maps_to_proxy_connection_error(error_type: type[ConnectionError]):
+    """Встроенный ConnectionError и его подклассы остаются повторяемой сетевой ошибкой."""
+    provider = _make_provider(side_effect=error_type("connection lost"))
+    with pytest.raises(ProxyConnectionError):
+        await provider.execute("Привет")
+
+
+@pytest.mark.asyncio
+async def test_per_minute_quota_is_rate_limit_not_daily_quota():
+    """«Quota exceeded per minute» — минутный лимит (RateLimitError), а не суточная квота."""
+    provider = _make_provider(side_effect=_http_error(429, "Error: Quota exceeded per minute"))
+    with pytest.raises(RateLimitError):
+        await provider.execute("Привет")
+
+
+@pytest.mark.asyncio
+async def test_daily_quota_still_detected_without_rate_signals():
+    """Суточная квота без признаков RPM/TPM по-прежнему даёт QuotaExceededError."""
+    provider = _make_provider(side_effect=_http_error(429, "Error: quota exceeded"))
+    with pytest.raises(QuotaExceededError):
+        await provider.execute("Привет")

@@ -152,7 +152,9 @@ def handle_openai_api_error(e: BaseException) -> NoReturn:
         "connectionrefusederror",
     )
     if (
-        any(sig in error_type_name for sig in net_signatures)
+        isinstance(e, ConnectionError)
+        or isinstance(root_error, ConnectionError)
+        or any(sig in error_type_name for sig in net_signatures)
         or any(sig in root_type_name for sig in net_signatures)
         or "server disconnected without sending a response" in combined_text
     ):
@@ -196,6 +198,8 @@ def handle_openai_api_error(e: BaseException) -> NoReturn:
 
     # 5.4 Превышение лимитов (429 / RPM vs Суточная квота)
     retry_delay_match = re.search(r'["\']?retryDelay["\']?:\s*["\']?(\d+(?:\.\d+)?)s?["\']?', full_text, re.IGNORECASE)
+    rate_limit_keywords = ("rate limit", "rpm", "tpm", "per minute", "too many requests")
+    is_explicit_rate_limit = any(kw in full_text for kw in rate_limit_keywords)
     quota_keywords = (
         "per day",
         "daily quota",
@@ -207,13 +211,13 @@ def handle_openai_api_error(e: BaseException) -> NoReturn:
         "free tier quota exhausted",
     )
     is_daily_quota = (
-        any(kw in full_text for kw in quota_keywords) and retry_delay_match is None and "rate limit" not in full_text
+        any(kw in full_text for kw in quota_keywords) and retry_delay_match is None and not is_explicit_rate_limit
     )
 
     if is_daily_quota:
         raise QuotaExceededError(f"Исчерпана суточная квота: {response_text}") from e
 
-    if status_code == 429 or "rate limit" in full_text or "too many requests" in full_text:
+    if status_code == 429 or is_explicit_rate_limit:
         retry_delay = 60.0
         if retry_delay_match:
             try:

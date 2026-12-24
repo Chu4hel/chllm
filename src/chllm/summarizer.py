@@ -361,7 +361,13 @@ class HierarchicalProcessor:
                     total=1,
                 )
                 await self._notify_progress(on_progress, "reduce", level, level)
-                final_res = await self._orchestrator.execute_single(prompt)
+                try:
+                    final_res = await self._orchestrator.execute_single(prompt)
+                except Exception as e:
+                    self._logger.error("Ошибка на этапе Reduce (уровень %d): %s", level, e)
+                    if self.config.fail_on_chunk_error:
+                        raise CHLLMError(f"Ошибка на этапе reduce (уровень {level}): {e}") from e
+                    return ""
                 return final_res or ""
 
             # Если объем слишком велик для одного промпта, нарезаем промежуточные выжимки на батчи
@@ -385,7 +391,19 @@ class HierarchicalProcessor:
                     total=len(batches),
                 )
                 await self._notify_progress(on_progress, f"reduce_l{level}", b_idx + 1, len(batches))
-                sub_summary = await self._orchestrator.execute_single(reduce_prompt)
+                try:
+                    sub_summary = await self._orchestrator.execute_single(reduce_prompt)
+                except Exception as e:
+                    self._logger.error(
+                        "Ошибка при промежуточном Reduce (уровень %d, группа %d/%d): %s",
+                        level,
+                        b_idx + 1,
+                        len(batches),
+                        e,
+                    )
+                    if self.config.fail_on_chunk_error:
+                        raise CHLLMError(f"Ошибка на этапе reduce (уровень {level}, группа {b_idx + 1}): {e}") from e
+                    continue
                 if sub_summary and sub_summary.strip():
                     next_level_summaries.append(sub_summary)
 
@@ -404,7 +422,13 @@ class HierarchicalProcessor:
             index=1,
             total=1,
         )
-        final_result = await self._orchestrator.execute_single(final_prompt)
+        try:
+            final_result = await self._orchestrator.execute_single(final_prompt)
+        except Exception as e:
+            self._logger.error("Ошибка на финальном этапе Reduce: %s", e)
+            if self.config.fail_on_chunk_error:
+                raise CHLLMError(f"Ошибка на финальном этапе reduce: {e}") from e
+            return ""
         return final_result or ""
 
 

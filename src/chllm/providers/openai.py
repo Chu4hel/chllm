@@ -2,12 +2,31 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from typing import Any, NoReturn
 
 from ..exceptions import ContentBlockedError, EmptyResponseError, InvalidRequestError, UnsupportedCapabilityError
 from ..multimodal import ImageInput, build_openai_multimodal_messages, messages_contain_images
 from .error_handling import build_openai_raw_fragment, handle_openai_api_error
+
+
+def _build_response_fragment(response: Any) -> str | None:
+    """Формирует ограниченный диагностический фрагмент ответа без choices."""
+    if response is None:
+        return None
+    dump = getattr(response, "model_dump", None)
+    if callable(dump):
+        try:
+            data = dump()
+        except Exception:
+            data = None
+        if data is not None:
+            return json.dumps(data, ensure_ascii=False, default=str)[:500]
+    if isinstance(response, Mapping):
+        return json.dumps(dict(response), ensure_ascii=False, default=str)[:500]
+    text = str(response)
+    return text[:500] if text else None
 
 
 class OpenAICompatibleProvider:
@@ -116,7 +135,7 @@ class OpenAICompatibleProvider:
                     "Ответ OpenAI-совместимого API пустой: отсутствует список choices.",
                     finish_reason=None,
                     content_length=0,
-                    raw_fragment=None,
+                    raw_fragment=_build_response_fragment(response),
                     provider="openai",
                 )
 

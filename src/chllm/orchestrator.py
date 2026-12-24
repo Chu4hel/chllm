@@ -32,6 +32,64 @@ T = TypeVar("T")
 logger = setup_logger(__name__)
 
 
+def _extract_text_from_result(result: Any) -> str:
+    """Извлекает текстовое содержимое из ответа провайдера.
+
+    Args:
+        result: Ответ провайдера (строка, словарь или объект).
+
+    Returns:
+        Текстовое содержимое ответа или пустая строка, если текст не найден.
+    """
+    if isinstance(result, str):
+        return result
+
+    def _get_field(obj: Any, fields: Sequence[str]) -> Any:
+        for field in fields:
+            if isinstance(obj, dict):
+                if field in obj:
+                    return obj[field]
+                continue
+
+            # Если это Mock-объект из unittest.mock
+            if hasattr(obj, "_mock_children"):
+                # Проверяем явно назначенные атрибуты у Mock
+                if field in getattr(obj, "_mock_children", {}) or field in getattr(obj, "__dict__", {}):
+                    val = getattr(obj, field)
+                    if not (hasattr(val, "_mock_return_value") and val._mock_name and not isinstance(val, str)):
+                        return val
+                    if isinstance(val, (str, int, float, list, dict)):
+                        return val
+                continue
+
+            if hasattr(obj, field):
+                val = getattr(obj, field, None)
+                if val is not None:
+                    return val
+        return None
+
+    text_fields = ("translated_text", "text", "content", "message", "result", "output")
+    container_fields = ("batch", "items", "data", "results", "translations")
+
+    # Проверяем, является ли result контейнером (объект или dict)
+    for c_field in container_fields:
+        container = _get_field(result, [c_field])
+        if container and isinstance(container, (list, tuple)) and len(container) > 0:
+            first_item = container[0]
+            if isinstance(first_item, str):
+                return first_item
+            val = _get_field(first_item, text_fields)
+            if val is not None:
+                return str(val)
+
+    # Совместимость с одиночными объектами-ответами
+    single_val = _get_field(result, text_fields)
+    if single_val is not None:
+        return str(single_val)
+
+    return ""
+
+
 class LLMProvider(Protocol):
     """Интерфейс для провайдеров LLM, работающих с оркестратором."""
 
@@ -113,6 +171,9 @@ class Orchestrator:
 
         Returns:
             Текстовый ответ модели.
+
+        Raises:
+            CHLLMError: Ошибки вызова провайдера пробрасываются без подавления.
         """
         if not prompt:
             return ""
@@ -120,59 +181,8 @@ class Orchestrator:
         # Провайдер сам знает, как превратить строку в нужный ему объект
         request_data = self._provider.pack_single_prompt(prompt)
 
-        try:
-            result = await self.execute(request_data)
-
-            if isinstance(result, str):
-                return result
-
-            def _get_field(obj: Any, fields: Sequence[str]) -> Any:
-                for field in fields:
-                    if isinstance(obj, dict):
-                        if field in obj:
-                            return obj[field]
-                        continue
-
-                    # Если это Mock-объект из unittest.mock
-                    if hasattr(obj, "_mock_children"):
-                        # Проверяем явно назначенные атрибуты у Mock
-                        if field in getattr(obj, "_mock_children", {}) or field in getattr(obj, "__dict__", {}):
-                            val = getattr(obj, field)
-                            if not (hasattr(val, "_mock_return_value") and val._mock_name and not isinstance(val, str)):
-                                return val
-                            if isinstance(val, (str, int, float, list, dict)):
-                                return val
-                        continue
-
-                    if hasattr(obj, field):
-                        val = getattr(obj, field, None)
-                        if val is not None:
-                            return val
-                return None
-
-            text_fields = ("translated_text", "text", "content", "message", "result", "output")
-            container_fields = ("batch", "items", "data", "results", "translations")
-
-            # Проверяем, является ли result контейнером (объект или dict)
-            for c_field in container_fields:
-                container = _get_field(result, [c_field])
-                if container and isinstance(container, (list, tuple)) and len(container) > 0:
-                    first_item = container[0]
-                    if isinstance(first_item, str):
-                        return first_item
-                    val = _get_field(first_item, text_fields)
-                    if val is not None:
-                        return str(val)
-
-            # Совместимость с одиночными объектами-ответами
-            single_val = _get_field(result, text_fields)
-            if single_val is not None:
-                return str(single_val)
-
-            return ""
-        except Exception as e:
-            self._logger.error("Ошибка при выполнении одиночного запроса: %s", e)
-            return ""
+        result = await self.execute(request_data)
+        return _extract_text_from_result(result)
 
     async def execute_structured(
         self,
@@ -202,6 +212,7 @@ class Orchestrator:
 
         Raises:
             ParsingError: Если после всех попыток коррекции не удалось получить валидные данные.
+            CHLLMError: Ошибки вызова провайдера пробрасываются без self-correction.
         """
         from .parser import RobustLLMParser
 

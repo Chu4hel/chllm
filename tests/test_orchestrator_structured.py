@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from pydantic import BaseModel
 
-from chllm.exceptions import ParsingError
+from chllm.exceptions import ContentBlockedError, ParsingError
 from chllm.orchestrator import Orchestrator
 
 
@@ -74,3 +74,18 @@ async def test_execute_structured_raises_parsing_error_after_max_retries():
 
     assert "Не удалось распарсить валидные элементы" in str(exc_info.value)
     assert mock_provider.execute.call_count == 2  # 1 основная + 1 повторная
+
+
+@pytest.mark.asyncio
+async def test_execute_structured_propagates_provider_error_without_retry():
+    """Ошибка провайдера пробрасывается сразу, без self-correction-ретраев."""
+    mock_provider = MagicMock()
+    mock_provider.pack_single_prompt = lambda p: p
+    mock_provider.execute = AsyncMock(side_effect=ContentBlockedError("finish_reason=SAFETY"))
+
+    orchestrator = Orchestrator(mock_provider)
+
+    with pytest.raises(ContentBlockedError, match="SAFETY"):
+        await orchestrator.execute_structured("Prompt", Product, max_correction_retries=2)
+
+    assert mock_provider.execute.call_count == 1

@@ -16,7 +16,7 @@ from ..exceptions import ContentBlockedError, EmptyResponseError, InvalidRequest
 from ..metrics import UsageMetrics
 from ..multimodal import ImageInput, build_openai_multimodal_messages, messages_contain_images
 from ..utils import mask_proxy_url
-from .error_handling import build_openai_raw_fragment, handle_openai_api_error
+from .error_handling import build_openai_raw_fragment, build_response_fragment, handle_openai_api_error
 
 
 class OpenAIRouterProvider:
@@ -324,7 +324,7 @@ class OpenAIRouterProvider:
                     "Ответ от роутера пустой: отсутствует список choices.",
                     finish_reason=None,
                     content_length=0,
-                    raw_fragment=None,
+                    raw_fragment=build_response_fragment(data),
                     provider="router",
                 )
 

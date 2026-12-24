@@ -70,6 +70,31 @@ def build_openai_raw_fragment(message: Any) -> str | None:
     return fallback[:300] if fallback else None
 
 
+def build_response_fragment(response: Any) -> str | None:
+    """Формирует ограниченный диагностический фрагмент ответа без choices.
+
+    Args:
+        response: Ответ SDK (объект с ``model_dump``) или словарь JSON.
+
+    Returns:
+        Строка до 500 символов или None для пустого ответа.
+    """
+    if response is None:
+        return None
+    dump = getattr(response, "model_dump", None)
+    if callable(dump):
+        try:
+            data = dump()
+        except Exception:
+            data = None
+        if data is not None:
+            return json.dumps(data, ensure_ascii=False, default=str)[:500]
+    if isinstance(response, Mapping):
+        return json.dumps(dict(response), ensure_ascii=False, default=str)[:500]
+    text = str(response)
+    return text[:500] if text else None
+
+
 def _extract_retry_after(response: Any) -> float | None:
     """Извлекает задержку повтора из заголовка HTTP ``Retry-After``.
 
@@ -262,8 +287,8 @@ def handle_openai_api_error(e: BaseException) -> NoReturn:
     full_text = f"{combined_text} {resp_lower}"
     # URL в тексте исключения (например, хост llm-rpm.example.com) не должен
     # срабатывать как маркер лимита; для текстовых эвристик убираем URL.
-    search_text = re.sub(r"https?://\S+", " ", full_text)
-    body_search = re.sub(r"https?://\S+", " ", body_text)
+    search_text = re.sub(r"https?://[^\s\"'<>]+", " ", full_text)
+    body_search = re.sub(r"https?://[^\s\"'<>]+", " ", body_text)
     structured_codes = _structured_error_codes(e, response_text)
 
     # 5.1 Геолокация

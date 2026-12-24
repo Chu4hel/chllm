@@ -1,4 +1,9 @@
-"""Опциональные файловые операции: chutils.fs с fallback на стандартную библиотеку."""
+"""Файловые операции: ``ensure_dir`` из chutils.fs с fallback на стандартную библиотеку.
+
+``atomic_write`` намеренно реализован локально: в допустимых версиях ``chutils``
+(в том числе 3.5.0) запись повторно закрывает файловый дескриптор при ошибке
+``os.replace``, что может закрыть чужой дескриптор с тем же номером.
+"""
 
 from __future__ import annotations
 
@@ -10,16 +15,13 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-_atomic_write_impl: Callable[..., Any] | None = None
 _ensure_dir_impl: Callable[..., Any] | None = None
 
 try:
-    from chutils.fs import atomic_write as _chutils_atomic_write
     from chutils.fs import ensure_dir as _chutils_ensure_dir
 except ImportError:
     pass
 else:
-    _atomic_write_impl = _chutils_atomic_write
     _ensure_dir_impl = _chutils_ensure_dir
 
 
@@ -51,10 +53,6 @@ def atomic_write(path: str | Path, content: str, encoding: str = "utf-8") -> Non
     Returns:
         None.
     """
-    if _atomic_write_impl is not None:
-        _atomic_write_impl(path, content, encoding=encoding)
-        return
-
     target = Path(path)
     ensure_dir(target.parent)
     # mkstemp даёт уникальное имя с коротким фиксированным префиксом (не зависит

@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+import chllm.metrics as metrics_module
 from chllm.metrics import TokenCounter, UsageMetrics
 
 
@@ -81,8 +82,10 @@ def _install_fake_tiktoken(
 def test_tiktoken_counter():
     tiktoken = pytest.importorskip("tiktoken")
     try:
-        tiktoken.encoding_for_model("gpt-4")
-    except (KeyError, ValueError, OSError):
+        metrics_module._load_with_timeout(
+            lambda: tiktoken.encoding_for_model("gpt-4"), metrics_module._TIKTOKEN_LOAD_TIMEOUT
+        )
+    except (KeyError, ValueError, OSError, TimeoutError):
         pytest.skip("Кодировка tiktoken недоступна без сети или кеша")
     counter = TokenCounter(strategy="tiktoken", model="gpt-4")
     assert counter.count("Hello world") == 2

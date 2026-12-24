@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import stat
 import sys
+import time
 import types
 from collections.abc import Sequence
 from typing import Any
@@ -16,16 +17,19 @@ from pydantic import BaseModel
 import chllm._fs as fs_module
 import chllm.metrics as metrics_module
 from chllm.exceptions import (
+    AuthenticationError,
     CHLLMError,
     ContentBlockedError,
     InvalidRequestError,
     NoActiveKeysError,
     ProxyConnectionError,
     QuotaExceededError,
+    RateLimitError,
+    ServiceUnavailableError,
     UnsupportedCapabilityError,
 )
 from chllm.metrics import TokenCounter
-from chllm.multimodal import MultimodalRequest, normalize_image, normalize_images
+from chllm.multimodal import MultimodalRequest, NormalizedImage, normalize_image, normalize_images
 from chllm.orchestrator import Orchestrator
 from chllm.providers.error_handling import handle_openai_api_error
 from chllm.providers.google_capabilities import model_supports_vision
@@ -42,7 +46,6 @@ from chllm.summarizer import HierarchicalProcessor, MapReduceConfig
 
 def test_atomic_write_uses_short_temp_prefix(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Временный файл не наследует длину имени цели и имеет короткий префикс."""
-    monkeypatch.setattr(fs_module, "_atomic_write_impl", None)
     captured: dict[str, object] = {}
     real_mkstemp = fs_module.tempfile.mkstemp
 
@@ -60,9 +63,8 @@ def test_atomic_write_uses_short_temp_prefix(tmp_path, monkeypatch: pytest.Monke
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX-права файлов")
-def test_atomic_write_creates_private_file(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fallback-запись создаёт файл с правами только для владельца (0600)."""
-    monkeypatch.setattr(fs_module, "_atomic_write_impl", None)
+def test_atomic_write_creates_private_file(tmp_path) -> None:
+    """Запись создаёт файл с правами только для владельца (0600)."""
     target = tmp_path / "secret.json"
     fs_module.atomic_write(target, "{}")
 
@@ -783,3 +785,206 @@ async def test_reduce_intermediate_error_respects_flag(
             await processor._hierarchical_reduce(["A" * 500, "B" * 500])
     else:
         assert await processor._hierarchical_reduce(["A" * 500, "B" * 500]) == "summary"
+
+
+# ---------------------------------------------------------------------------
+# Четвёртый раунд замечаний CodeRabbit (PR #5)
+# ---------------------------------------------------------------------------
+
+
+def test_tiktoken_loading_timeout_falls_back_to_heuristic(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Зависшая загрузка кодировки не блокирует count: используется эвристика."""
+
+    def slow(model: str) -> Any:
+        time.sleep(0.5)
+        return object()
+
+    fake_module = types.ModuleType("tiktoken")
+    fake_module.encoding_for_model = slow  # type: ignore[attr-defined]
+    fake_module.get_encoding = slow  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "tiktoken", fake_module)
+    monkeypatch.setattr(metrics_module, "_TIKTOKEN_LOAD_TIMEOUT", 0.05)
+
+    counter = TokenCounter(strategy="tiktoken", model="gpt-4")
+    assert counter.count("Hello world", language="en") == 5
+
+
+def test_tiktoken_fallback_loading_timeout_falls_back_to_heuristic(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Зависшая запасная загрузка cl100k_base также не блокирует count."""
+
+    def unknown_model(model: str) -> Any:
+        raise KeyError(model)
+
+    def slow_encoding(name: str) -> Any:
+        time.sleep(0.5)
+        return object()
+
+    fake_module = types.ModuleType("tiktoken")
+    fake_module.encoding_for_model = unknown_model  # type: ignore[attr-defined]
+    fake_module.get_encoding = slow_encoding  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "tiktoken", fake_module)
+    monkeypatch.setattr(metrics_module, "_TIKTOKEN_LOAD_TIMEOUT", 0.05)
+
+    counter = TokenCounter(strategy="tiktoken", model="unknown-model")
+    assert counter.count("Hello world", language="en") == 5
+
+
+@pytest.mark.asyncio
+async def test_execute_structured_snapshots_normalizable_images_alongside_custom(tmp_path) -> None:
+    """Нестандартный элемент не отменяет снимок остальных изображений."""
+    original = b"\x89PNG\r\n\x1a\noriginal"
+    changed = b"\x89PNG\r\n\x1a\nchanged!"
+    image_path = tmp_path / "img.png"
+    image_path.write_bytes(original)
+    seen: list[tuple[object, ...]] = []
+
+    class _Provider:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def pack_single_prompt(self, prompt: str) -> str:
+            return prompt
+
+        def pack_multimodal_prompt(self, prompt: str, images: Sequence[object]) -> dict[str, object]:
+            received = tuple(images)
+            seen.append(received)
+            return {"prompt": prompt, "images": received}
+
+        async def execute(self, data: object) -> str:
+            self.calls += 1
+            if self.calls == 1:
+                image_path.write_bytes(changed)
+                return '{"items": [{"title": "Broken"'
+            return '{"items": [{"title": "Pen", "price": 1.5}]}'
+
+    orchestrator = Orchestrator(_Provider())
+    result = await orchestrator.execute_structured(
+        "Prompt", _Product, images=[image_path, "img1"], max_correction_retries=1
+    )
+
+    assert result[0].title == "Pen"
+    assert len(seen) == 2
+    for first, second in seen:
+        assert isinstance(first, NormalizedImage)
+        assert first.data == original
+        assert second == "img1"
+
+
+def test_suppressed_timeout_context_does_not_hide_auth_error() -> None:
+    """401, созданный через `from None`, остаётся AuthenticationError, а не сетевым таймаутом."""
+    httpx = pytest.importorskip("httpx")
+    req = httpx.Request("POST", "https://api.example.com/v1/chat/completions")
+    try:
+        try:
+            raise httpx.ReadTimeout("timeout", request=req)
+        except httpx.ReadTimeout:
+            try:
+                resp = httpx.Response(401, text="unauthorized", request=req)
+                resp.raise_for_status()
+            except httpx.HTTPStatusError:
+                raise RuntimeError("401") from None
+    except RuntimeError as outer:
+        outer.status_code = 401  # type: ignore[attr-defined]
+        outer.response = types.SimpleNamespace(  # type: ignore[attr-defined]
+            status_code=401, text="unauthorized", headers={}
+        )
+        with pytest.raises(AuthenticationError):
+            handle_openai_api_error(outer)
+
+
+def _status_exception(status: int, body: str, headers: dict[str, str]) -> BaseException:
+    """Создаёт исключение с полями ответа, которые разбирает handle_openai_api_error."""
+    response = types.SimpleNamespace(status_code=status, text=body, headers=headers)
+    err = RuntimeError(f"HTTP {status}")
+    err.status_code = status  # type: ignore[attr-defined]
+    err.response = response  # type: ignore[attr-defined]
+    return err
+
+
+def test_retry_after_header_sets_rate_limit_delay() -> None:
+    """Заголовок Retry-After задаёт retry_delay для 429."""
+    err = _status_exception(429, '{"error": {"message": "Too many requests"}}', {"Retry-After": "120"})
+    with pytest.raises(RateLimitError) as exc_info:
+        handle_openai_api_error(err)
+    assert exc_info.value.retry_delay == 120.0
+
+
+def test_retry_after_header_sets_service_unavailable_delay() -> None:
+    """Заголовок Retry-After задаёт retry_delay для 503."""
+    err = _status_exception(503, "Service Unavailable", {"retry-after": "45"})
+    with pytest.raises(ServiceUnavailableError) as exc_info:
+        handle_openai_api_error(err)
+    assert exc_info.value.retry_delay == 45.0
+
+
+def test_rate_limit_falls_back_to_body_retry_delay_without_header() -> None:
+    """Без заголовка Retry-After задержка берётся из тела (retryDelay)."""
+    body = '{"error": {"message": "Too many requests", "retryDelay": "75s"}}'
+    err = _status_exception(429, body, {})
+    with pytest.raises(RateLimitError) as exc_info:
+        handle_openai_api_error(err)
+    assert exc_info.value.retry_delay == 75.0
+
+
+def test_structured_insufficient_quota_maps_to_quota_exceeded() -> None:
+    """Структурированный код insufficient_quota распознаётся как исчерпанная квота."""
+    body = '{"error": {"type": "insufficient_quota", "message": "Credit balance exhausted"}}'
+    err = _status_exception(429, body, {})
+    with pytest.raises(QuotaExceededError):
+        handle_openai_api_error(err)
+
+
+def test_regular_rate_limit_429_stays_rate_limit_error() -> None:
+    """Обычный временный 429 без кода квоты остаётся RateLimitError."""
+    body = '{"error": {"type": "rate_limit_exceeded", "message": "Rate limit reached"}}'
+    err = _status_exception(429, body, {})
+    with pytest.raises(RateLimitError):
+        handle_openai_api_error(err)
+
+
+def test_model_supports_vision_excludes_tts_variants() -> None:
+    """TTS-варианты Gemini не считаются моделями с поддержкой изображений."""
+    assert model_supports_vision("gemini-2.5-flash-preview-tts") is False
+    assert model_supports_vision("models/gemini-2.5-flash-preview-tts") is False
+    assert model_supports_vision("gemini-2.5-flash") is True
+
+
+@pytest.mark.asyncio
+async def test_google_generate_rejects_image_contents_when_vision_disabled() -> None:
+    """Прямой generate с изображением в contents отклоняется до обращения к SDK."""
+    google_types = pytest.importorskip("google.genai.types")
+    mock_client = MagicMock()
+    generate = AsyncMock()
+    mock_client.aio.models.generate_content = generate
+    provider = GoogleGenAIProvider(client=mock_client, supports_vision=False)
+    part = google_types.Part.from_bytes(data=b"\x89PNG\r\n\x1a\nfake", mime_type="image/png")
+    content = google_types.Content(role="user", parts=[part])
+
+    for contents in (content, [content]):
+        with pytest.raises(UnsupportedCapabilityError):
+            await provider.generate(contents=contents)
+    generate.assert_not_awaited()
+
+    text_contents = [types.SimpleNamespace(parts=[types.SimpleNamespace(text="привет")])]
+    mock_response = MagicMock()
+    mock_response.text = "ok"
+    generate = AsyncMock(return_value=mock_response)
+    mock_client.aio.models.generate_content = generate
+    assert await provider.generate(contents=text_contents) == "ok"
+
+
+@pytest.mark.asyncio
+async def test_pool_batch_support_updates_after_nested_pool_failure() -> None:
+    """Внешний пул считывает supports_batch_lists вложенного пула после его попытки с ошибкой."""
+    batch_provider = _PoolStubProvider("batch")
+    batch_provider.execute = AsyncMock(side_effect=ContentBlockedError("blocked"))  # type: ignore[method-assign]
+    text_provider = _PoolStubProvider("text")
+    text_provider.supports_batch_lists = False  # type: ignore[attr-defined]
+    inner = KeyPoolProvider.from_providers([batch_provider, text_provider], strategy=RotationStrategy.PRIORITY)
+    outer = KeyPoolProvider.from_providers([inner], strategy=RotationStrategy.PRIORITY)
+
+    assert outer.supports_batch_lists is False
+    with pytest.raises(ContentBlockedError):
+        await outer.execute(["a", "b"])
+    assert inner.supports_batch_lists is True
+    assert outer.supports_batch_lists is True

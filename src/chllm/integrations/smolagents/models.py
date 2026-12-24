@@ -18,19 +18,10 @@ from smolagents.models import (
     Model,
 )
 
+from ..._logging import setup_logger
 from ...agentic.domain import AgentMode, AgentTaskType, IInteractiveQueue
 from ...buffer import FileTaskQueue
 from ...context import build_step_limit_instruction, compress_history_messages
-
-try:
-    from chutils.logger import setup_logger
-except ImportError:
-    import logging
-
-    def setup_logger(name: str = "chllm") -> Any:
-        """Создает резервный логгер, если chutils не установлен."""
-        return logging.getLogger(name)
-
 
 logger = setup_logger("chllm.integrations.smolagents.models")
 

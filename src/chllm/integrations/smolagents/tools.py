@@ -11,15 +11,7 @@ if TYPE_CHECKING:
 else:
     Tool = Any
 
-try:
-    from chutils.logger import setup_logger
-except ImportError:
-    import logging
-
-    def setup_logger(name: str = "chllm") -> Any:
-        """Создает резервный логгер, если chutils не установлен."""
-        return logging.getLogger(name)
-
+from ..._logging import setup_logger
 
 logger = setup_logger("chllm.integrations.smolagents.tools")
 
@@ -104,7 +96,17 @@ def agent_tool(
     description: str | None = None,
     loop: asyncio.AbstractEventLoop | None = None,
 ) -> Any:
-    """Декоратор динамической регистрации инструмента smolagents (Dynamic Tool Registry)."""
+    """Декоратор динамической регистрации инструмента smolagents (Dynamic Tool Registry).
+
+    Args:
+        func: Декорируемая функция или None для использования в качестве фабрики.
+        name: Имя инструмента (по умолчанию берётся из имени функции).
+        description: Описание инструмента (по умолчанию из docstring функции).
+        loop: Целевой цикл событий для асинхронных функций.
+
+    Returns:
+        Обёртка функции в инструмент smolagents или декоратор.
+    """
     try:
         import smolagents  # noqa: F401
     except ImportError as exc:

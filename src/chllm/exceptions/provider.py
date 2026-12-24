@@ -1,5 +1,11 @@
 """Исключения, связанные с вызовами и квотами LLM-провайдеров."""
 
+from .access import (
+    AuthenticationError,
+    ContentBlockedError,
+    LocationUnsupportedError,
+    ProxyConnectionError,
+)
 from .base import CHLLMError
 
 
@@ -31,17 +37,12 @@ class ServiceUnavailableError(CHLLMError):
         "Задержка в секундах перед следующей попыткой"
 
 
-class AuthenticationError(CHLLMError):
-    """Ошибка аутентификации (неверный API ключ)."""
-
-
-class ContentBlockedError(CHLLMError):
-    """Запрос или ответ заблокирован фильтрами безопасности провайдера."""
-
-
-class LocationUnsupportedError(CHLLMError):
-    """Блокировка доступа по географическому региону (User location is not supported)."""
-
-
-class ProxyConnectionError(CHLLMError):
-    """Сбой подключения к прокси-серверу или ошибка сетевого протокола LLM."""
+__all__ = [
+    "AuthenticationError",
+    "ContentBlockedError",
+    "LocationUnsupportedError",
+    "ProxyConnectionError",
+    "QuotaExceededError",
+    "RateLimitError",
+    "ServiceUnavailableError",
+]

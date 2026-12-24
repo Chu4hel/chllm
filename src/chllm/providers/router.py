@@ -7,12 +7,12 @@ vLLM, LiteLLM, Ollama, LocalAI и удаленным OpenAI-совместимы
 from __future__ import annotations
 
 import asyncio
-import logging  # chutils: ignore[ChutilsIntegrationRule]
 import re
 import urllib.parse
 import uuid
 from typing import Any, NoReturn
 
+from .._logging import setup_logger
 from ..exceptions import (
     AuthenticationError,
     CHLLMError,
@@ -25,21 +25,6 @@ from ..exceptions import (
 )
 from ..metrics import UsageMetrics
 from ..utils import mask_proxy_url
-
-try:
-    from chutils.logger import setup_logger
-except ImportError:
-
-    def setup_logger(name: str = "chllm.providers.router") -> Any:
-        """Создает резервный логгер, если chutils не установлен.
-
-        Args:
-            name: Имя логгера.
-
-        Returns:
-            Экземпляр логгера logging.Logger.
-        """
-        return logging.getLogger(name)
 
 
 class OpenAIRouterProvider:

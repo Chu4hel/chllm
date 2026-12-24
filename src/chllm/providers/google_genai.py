@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import logging  # chutils: ignore[ChutilsIntegrationRule]
 import re
 from typing import Any, NoReturn
 
 from pydantic import BaseModel, Field
 
+from .._logging import setup_logger
 from ..exceptions import (
     AuthenticationError,
     CHLLMError,
@@ -19,21 +19,6 @@ from ..exceptions import (
     RateLimitError,
     ServiceUnavailableError,
 )
-
-try:
-    from chutils.logger import setup_logger
-except ImportError:
-
-    def setup_logger(name: str = "chllm.providers.google_genai") -> Any:
-        """Создает резервный логгер, если chutils не установлен.
-
-        Args:
-            name: Имя логгера.
-
-        Returns:
-            Экземпляр логгера logging.Logger.
-        """
-        return logging.getLogger(name)
 
 
 def model_supports_thinking(model_name: str) -> bool:

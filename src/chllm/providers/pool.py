@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging  # chutils: ignore[ChutilsIntegrationRule]
 import time
 from collections.abc import Callable, Sequence
 from enum import StrEnum
@@ -11,6 +10,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from .._logging import setup_logger
 from ..exceptions import (
     AuthenticationError,
     NoActiveKeysError,
@@ -19,21 +19,6 @@ from ..exceptions import (
     RateLimitError,
 )
 from ..orchestrator import LLMProvider
-
-try:
-    from chutils.logger import setup_logger
-except ImportError:
-
-    def setup_logger(name: str = "chllm.providers.pool") -> Any:
-        """Создает резервный логгер, если chutils не установлен.
-
-        Args:
-            name: Имя логгера.
-
-        Returns:
-            Экземпляр логгера logging.Logger.
-        """
-        return logging.getLogger(name)
 
 
 class KeyStatus(StrEnum):

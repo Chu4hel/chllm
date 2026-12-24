@@ -1,6 +1,7 @@
 """Тесты для GoogleGenAIProvider, разбора ошибок, dynamic timeout и thinking fallback."""
 
 import asyncio
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -260,7 +261,7 @@ def test_init_client_api_version_and_proxy(monkeypatch):
     """Проверка передачи api_version и прокси-конфига в HttpOptions."""
     import google.genai as genai
 
-    captured: dict[str, object] = {}
+    captured: dict[str, Any] = {}
 
     class FakeClient:
         def __init__(self, api_key=None, http_options=None):

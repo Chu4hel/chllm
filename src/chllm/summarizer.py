@@ -13,27 +13,11 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from ._logging import setup_logger
 from .batch_processor import AsyncBatchProcessor
 from .chunker import ChunkingConfig, TextChunker
 from .exceptions import CHLLMError
 from .orchestrator import LLMProvider, Orchestrator
-
-try:
-    from chutils.logger import setup_logger
-except ImportError:
-    import logging  # chutils: ignore[ChutilsIntegrationRule]
-
-    def setup_logger(name: str = "chllm") -> Any:
-        """Создает резервный логгер, если chutils не установлен.
-
-        Args:
-            name: Имя логгера.
-
-        Returns:
-            Экземпляр логгера.
-        """
-        return logging.getLogger(name)
-
 
 logger = setup_logger(__name__)
 

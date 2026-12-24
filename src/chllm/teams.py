@@ -13,7 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from chutils import setup_logger
+from ._logging import setup_logger
 
 logger = setup_logger("ch_agent.teams")
 
@@ -161,7 +161,15 @@ class AgentTeam:
         return self.coordinator.run(task, **kwargs)
 
     async def arun(self, task: str, **kwargs: Any) -> Any:
-        """Асинхронная обёртка над ``run`` (выполняется в отдельном потоке)."""
+        """Асинхронная обёртка над ``run`` (выполняется в отдельном потоке).
+
+        Args:
+            task: Текст задачи для координатора.
+            **kwargs: Дополнительные аргументы ``agent.run``.
+
+        Returns:
+            Результат работы координатора.
+        """
         import asyncio
 
         return await asyncio.to_thread(self.coordinator.run, task, **kwargs)

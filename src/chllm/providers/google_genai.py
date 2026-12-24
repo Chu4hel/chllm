@@ -511,11 +511,11 @@ class GoogleGenAIProvider:
         for item in items:
             parts = self._field(item, "parts") or [item]
             for part in parts:
-                for blob_attr in ("inline_data", "file_data"):
+                for blob_attr in ("inline_data", "inlineData", "file_data", "fileData"):
                     blob = self._field(part, blob_attr)
                     if blob is None:
                         continue
-                    mime = self._field(blob, "mime_type") or ""
+                    mime = self._field(blob, "mime_type") or self._field(blob, "mimeType") or ""
                     if isinstance(mime, str) and mime.startswith("image/"):
                         raise UnsupportedCapabilityError(f"Модель '{self.model}' не поддерживает vision/изображения")
 

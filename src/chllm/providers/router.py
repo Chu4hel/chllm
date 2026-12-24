@@ -250,8 +250,15 @@ class OpenAIRouterProvider:
             # Не мутируем переданный список и не теряем системную инструкцию.
             messages = [{"role": "system", "content": system_instruction}, *messages]
 
-        if self.supports_vision is False and messages_contain_images(messages):
-            raise UnsupportedCapabilityError(f"Модель '{self.model}' не поддерживает vision/изображения")
+        if self.supports_vision is False:
+            if messages_contain_images(messages):
+                raise UnsupportedCapabilityError(f"Модель '{self.model}' не поддерживает vision/изображения")
+            extra_messages = self.extra_payload.get("messages")
+            if isinstance(extra_messages, list):
+                if not all(isinstance(item, Mapping) for item in extra_messages):
+                    raise InvalidRequestError("Список messages должен состоять только из словарей сообщений.")
+                if messages_contain_images(extra_messages):
+                    raise UnsupportedCapabilityError(f"Модель '{self.model}' не поддерживает vision/изображения")
 
         session_id = self._create_request_session_id()
 

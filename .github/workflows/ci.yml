@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, "dev*" ]
   pull_request:
     branches: [ main, master ]
 
@@ -46,5 +46,27 @@ jobs:
       - name: Run chutils dev ai-lint
         run: uv run chutils dev ai-lint
 
-      - name: Run tests with pytest
+      - name: Run tests with coverage
+        run: uv run pytest --cov=chllm --cov-report=term-missing --cov-fail-under=70
+
+  extras:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+          python-version: "3.12"
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies with optional extras
+        run: uv sync --extra smolagents --extra tokens
+
+      - name: Run tests with optional extras
         run: uv run pytest

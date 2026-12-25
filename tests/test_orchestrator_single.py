@@ -2,6 +2,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from chllm.exceptions import ContentBlockedError
 from chllm.orchestrator import Orchestrator
 
 
@@ -68,3 +69,13 @@ async def test_execute_single_with_dict_direct_result(mock_provider):
 
     result = await orchestrator.execute_single("Hello")
     assert result == "Direct Output"
+
+
+@pytest.mark.asyncio
+async def test_execute_single_propagates_provider_error(mock_provider):
+    """Проверка, что ошибка провайдера не превращается в пустую строку."""
+    mock_provider.execute.side_effect = ContentBlockedError("finish_reason=SAFETY")
+    orchestrator = Orchestrator(mock_provider)
+
+    with pytest.raises(ContentBlockedError, match="SAFETY"):
+        await orchestrator.execute_single("Hello")

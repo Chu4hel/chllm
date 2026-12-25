@@ -3,52 +3,121 @@
 from __future__ import annotations
 
 import asyncio
-import logging  # chutils: ignore[ChutilsIntegrationRule]
-import re
+from collections.abc import Mapping, Sequence
 from typing import Any, NoReturn
 
 from pydantic import BaseModel, Field
 
-from ..exceptions import (
-    AuthenticationError,
-    CHLLMError,
-    ContentBlockedError,
-    LocationUnsupportedError,
-    ProxyConnectionError,
-    QuotaExceededError,
-    RateLimitError,
-    ServiceUnavailableError,
+from .._logging import setup_logger
+from ..exceptions import ContentBlockedError, EmptyResponseError, InvalidRequestError, UnsupportedCapabilityError
+from ..multimodal import (
+    ImageInput,
+    build_gemini_content,
+    build_gemini_contents_from_messages,
+    coerce_gemini_contents,
+    messages_contain_images,
+    split_gemini_system_instruction,
 )
-
-try:
-    from chutils.logger import setup_logger
-except ImportError:
-
-    def setup_logger(name: str = "chllm.providers.google_genai") -> Any:
-        """Создает резервный логгер, если chutils не установлен.
-
-        Args:
-            name: Имя логгера.
-
-        Returns:
-            Экземпляр логгера logging.Logger.
-        """
-        return logging.getLogger(name)
+from .google_capabilities import model_supports_thinking, model_supports_vision
+from .google_errors import handle_gemini_api_error
 
 
-def model_supports_thinking(model_name: str) -> bool:
-    """Проверяет, поддерживает ли модель управление параметрами thinking.
+def _get_gemini_finish_reason(response: Any) -> str | None:
+    """Извлекает finish_reason первого кандидата ответа Gemini.
 
     Args:
-        model_name: Имя модели Gemini.
+        response: Ответ generate_content.
 
     Returns:
-        True, если модель поддерживает thinking, иначе False.
+        Строковое значение finish_reason или None.
     """
-    if not model_name:
-        return False
-    name = model_name.lower()
-    return "thinking" in name or "2.5" in name or "3." in name or "gemini-3" in name
+    if response is None:
+        return None
+    candidates = getattr(response, "candidates", None)
+    if not isinstance(candidates, (list, tuple)) or not candidates:
+        return None
+    finish_reason = getattr(candidates[0], "finish_reason", None)
+    if finish_reason is None:
+        return None
+    value = getattr(finish_reason, "value", finish_reason)
+    return str(value)
+
+
+def _build_gemini_raw_fragment(response: Any) -> str | None:
+    """Формирует краткую диагностику пустого ответа Gemini.
+
+    Args:
+        response: Ответ generate_content.
+
+    Returns:
+        Строка с finish_message, prompt_feedback и составом частей или None.
+    """
+    if response is None:
+        return None
+    parts: list[str] = []
+    candidates = getattr(response, "candidates", None)
+    candidate = candidates[0] if isinstance(candidates, (list, tuple)) and candidates else None
+    if candidate is not None:
+        finish_message = getattr(candidate, "finish_message", None)
+        if isinstance(finish_message, str) and finish_message.strip():
+            parts.append(f"finish_message={finish_message[:300]}")
+        content = getattr(candidate, "content", None)
+        content_parts = getattr(content, "parts", None) if content is not None else None
+        if isinstance(content_parts, (list, tuple)) and content_parts:
+            flags: list[str] = []
+            for part in content_parts:
+                for attr, flag in (
+                    ("thought", "thought"),
+                    ("thought_signature", "thought_signature"),
+                    ("function_call", "function_call"),
+                    ("inline_data", "inline_data"),
+                    ("file_data", "file_data"),
+                ):
+                    if getattr(part, attr, None):
+                        flags.append(flag)
+            unique_flags = list(dict.fromkeys(flags))
+            parts.append(f"parts={len(content_parts)}" + (f" ({', '.join(unique_flags)})" if unique_flags else ""))
+    feedback = getattr(response, "prompt_feedback", None)
+    if feedback:
+        block_reason = getattr(feedback, "block_reason", None)
+        block_reason_message = getattr(feedback, "block_reason_message", None)
+        if block_reason is not None:
+            parts.append(f"block_reason={getattr(block_reason, 'value', block_reason)}")
+        if isinstance(block_reason_message, str) and block_reason_message:
+            parts.append(f"block_reason_message={block_reason_message[:200]}")
+    return "; ".join(parts)[:500] if parts else None
+
+
+def _estimate_contents_text_length(contents: Any) -> int:
+    """Оценивает длину текста в объекте contents Gemini для расчёта таймаута.
+
+    Учитываются только текстовые части: строки, Content/Part с ``text`` и их
+    списки; вложения изображений длину не увеличивают.
+
+    Args:
+        contents: Строка, Content/Part или список таковых.
+
+    Returns:
+        Суммарная длина текстовых частей в символах.
+    """
+    if contents is None:
+        return 0
+    if isinstance(contents, str):
+        return len(contents)
+    if isinstance(contents, Mapping):
+        return sum(_estimate_contents_text_length(contents.get(key)) for key in ("text", "content", "parts"))
+    if isinstance(contents, (list, tuple)):
+        return sum(_estimate_contents_text_length(item) for item in contents)
+    text = getattr(contents, "text", None)
+    if isinstance(text, str):
+        return len(text)
+    parts = getattr(contents, "parts", None)
+    if parts:
+        return _estimate_contents_text_length(parts)
+    content = getattr(contents, "content", None)
+    if content is not None and content is not contents:
+        return _estimate_contents_text_length(content)
+    return 0
 
 
 class GeminiThinkingConfig(BaseModel):
@@ -56,7 +125,7 @@ class GeminiThinkingConfig(BaseModel):
 
     thinking_level: str | None = Field(
         default=None,
-        description="Уровень размышлений (например, 'LOW', 'MEDIUM', 'HIGH', 'MINIMAL').",
+        description="Уровень размышлений (например, 'LOW', 'MEDIUM', 'HIGH', 'XHIGH', 'MINIMAL').",
     )
     thinking_budget: int | None = Field(
         default=None,
@@ -70,6 +139,9 @@ class GoogleGenAIProvider:
     Обеспечивает интеллектуальный разбор сетевых ошибок и квот (429 RPM vs Quota, гео-блокировки, прокси),
     поддержку динамического плавающего таймаута и автоматический fallback параметров thinking.
     """
+
+    # Список строк трактуется как единый промпт (склейка через "\n"), а не батч задач.
+    supports_batch_lists = False
 
     def __init__(
         self,
@@ -86,6 +158,8 @@ class GoogleGenAIProvider:
         max_timeout: float = 1200.0,
         tokens_per_second: float = 18.0,
         logger: Any | None = None,
+        api_version: str | None = "v1beta",
+        supports_vision: bool | None = None,
     ) -> None:
         """Инициализирует GoogleGenAIProvider.
 
@@ -103,6 +177,10 @@ class GoogleGenAIProvider:
             max_timeout: Максимальный потолок таймаута (сек).
             tokens_per_second: Пессимистичная скорость генерации (токенов/сек).
             logger: Пользовательский логгер.
+            api_version: Версия Gemini API (по умолчанию 'v1beta' для совместимости
+                с google-genai 2.x; None — версия по умолчанию SDK, в 3.x это 'v1').
+            supports_vision: Явный признак поддержки изображений; None — определить
+                по имени модели через model_supports_vision.
         """
         self.model = model
         self.api_key = api_key
@@ -116,6 +194,8 @@ class GoogleGenAIProvider:
         self.max_timeout = max_timeout
         self.tokens_per_second = tokens_per_second
         self.logger = logger or setup_logger("chllm.providers.google_genai")
+        self.api_version = api_version
+        self.supports_vision = model_supports_vision(model) if supports_vision is None else supports_vision
 
         if client is not None:
             self._client = client
@@ -133,18 +213,20 @@ class GoogleGenAIProvider:
                 "pip install 'chllm[gemini]' или pip install google-genai"
             ) from err
 
-        http_options = None
-        if self.proxy_url:
-            httpx_config: dict[str, Any] = {
-                "http2": False,
-                "headers": {"Connection": "close"},
-                "proxy": self.proxy_url,
-            }
-            http_options = types.HttpOptions(
-                api_version="v1beta",
-                client_args=httpx_config,
-                async_client_args=httpx_config,
-            )
+        http_options: Any = None
+        if self.proxy_url or self.api_version is not None:
+            options_kwargs: dict[str, Any] = {}
+            if self.api_version is not None:
+                options_kwargs["api_version"] = self.api_version
+            if self.proxy_url:
+                httpx_config: dict[str, Any] = {
+                    "http2": False,
+                    "headers": {"Connection": "close"},
+                    "proxy": self.proxy_url,
+                }
+                options_kwargs["client_args"] = httpx_config
+                options_kwargs["async_client_args"] = httpx_config
+            http_options = types.HttpOptions(**options_kwargs)
 
         return genai.Client(api_key=self.api_key, http_options=http_options)
 
@@ -251,6 +333,8 @@ class GoogleGenAIProvider:
     def handle_api_error(self, e: BaseException) -> NoReturn:
         """Универсальный метод интеллектуального разбора ошибок от Gemini SDK.
 
+        Делегирует классификацию в ``handle_gemini_api_error``.
+
         Args:
             e: Исходное исключение.
 
@@ -267,159 +351,17 @@ class GoogleGenAIProvider:
         Returns:
             Ничего не возвращает (всегда возбуждает типизированное исключение NoReturn).
         """
-        # 1. Если это таймаут или прерывание запроса
-        if isinstance(e, (asyncio.TimeoutError, TimeoutError, asyncio.CancelledError)):
-            raise ProxyConnectionError(f"Таймаут или прерывание запроса ИИ: {type(e).__name__}") from e
-
-        # 2. Если исключение уже типизировано как ошибка библиотеки, пробрасываем
-        if isinstance(
-            e,
-            (
-                RateLimitError,
-                QuotaExceededError,
-                ServiceUnavailableError,
-                LocationUnsupportedError,
-                ProxyConnectionError,
-                ContentBlockedError,
-                AuthenticationError,
-            ),
-        ):
-            raise e
-
-        # 3. Рекурсивный поиск корневой причины ошибки
-        root_error: BaseException = e
-        visited: set[int] = {id(root_error)}
-        while True:
-            candidate = root_error.__cause__ or root_error.__context__
-            if candidate is None or id(candidate) in visited:
-                break
-            visited.add(id(candidate))
-            root_error = candidate
-
-        error_type_name = type(e).__name__.lower()
-        root_type_name = type(root_error).__name__.lower()
-        error_str = str(e).lower()
-        root_str = str(root_error).lower()
-        combined_text = f"{error_str} {root_str}"
-
-        # 4. Проверка сетевых сбоев и ошибок прокси
-        net_signatures = (
-            "remoteprotocolerror",
-            "connecterror",
-            "connecttimeout",
-            "readtimeout",
-            "networkerror",
-            "proxyerror",
-            "readerror",
-            "timeoutexception",
-            "connectionreseterror",
-            "connectionrefusederror",
-        )
-        is_net_error = (
-            any(sig in error_type_name for sig in net_signatures)
-            or any(sig in root_type_name for sig in net_signatures)
-            or "server disconnected without sending a response" in combined_text
-            or "connection reset" in combined_text
-            or "connection refused" in combined_text
-        )
-        if is_net_error:
-            msg = f"Прокси/сетевая ошибка: {type(root_error).__name__} - {root_error!s}"
-            raise ProxyConnectionError(msg) from e
-
-        # 5. Ошибки аутентификации
-        auth_signatures = ("api_key_invalid", "unauthenticated", "permission_denied", "invalid api key")
-        if any(sig in combined_text for sig in auth_signatures):
-            raise AuthenticationError(f"Ошибка аутентификации Gemini API: {e}") from e
-
-        # 6. Блокировка по геолокации
-        if "user location is not supported" in combined_text:
-            raise LocationUnsupportedError(f"Доступ заблокирован по геолокации (User location unsupported): {e}") from e
-
-        # 7. Недоступность сервиса (503 / Unavailable / Overloaded)
-        retry_delay_match = re.search(
-            r'["\']?retryDelay["\']?:\s*["\']?(\d+(?:\.\d+)?)s?["\']?',
-            combined_text,
-            re.IGNORECASE,
-        )
-        has_retry_delay = retry_delay_match is not None
-
-        is_503 = (
-            "503" in combined_text
-            or "unavailable" in combined_text
-            or "overloaded" in combined_text
-            or getattr(e, "code", None) == 503
-        )
-        if is_503:
-            retry_delay = 30.0
-            if retry_delay_match:
-                try:
-                    retry_delay = float(retry_delay_match.group(1))
-                except ValueError:
-                    retry_delay = 30.0
-
-            raise ServiceUnavailableError(
-                f"Сервис Gemini временно перегружен или недоступен (503). Повтор через {retry_delay}с.",
-                retry_delay=retry_delay,
-            ) from e
-
-        # 8. Суточная квота vs минутный лимит (429)
-        # В Google GenAI статус 429 часто содержит "RESOURCE_EXHAUSTED".
-        # Наличие retryDelay или упоминаний RPM/TPM/rate limit указывает на временный минутный лимит.
-        rate_limit_keywords = ("rate limit", "rpm", "tpm", "per minute", "too many requests")
-        is_explicit_rate_limit = any(kw in combined_text for kw in rate_limit_keywords)
-
-        daily_quota_signatures = [
-            "per day",
-            "daily quota",
-            "day quota",
-            "quota exceeded",
-            "free tier quota exhausted",
-        ]
-        is_daily_quota = (
-            any(sig in combined_text for sig in daily_quota_signatures)
-            and not has_retry_delay
-            and not is_explicit_rate_limit
-        )
-
-        if is_daily_quota:
-            raise QuotaExceededError(f"Исчерпана суточная квота Gemini API: {e}") from e
-
-        is_429 = (
-            "429" in combined_text
-            or getattr(e, "code", None) == 429
-            or has_retry_delay
-            or is_explicit_rate_limit
-            or "resource_exhausted" in combined_text
-            or "exhausted" in combined_text
-        )
-
-        if is_429:
-            retry_delay = 60.0
-            if retry_delay_match:
-                try:
-                    retry_delay = float(retry_delay_match.group(1))
-                except ValueError:
-                    retry_delay = 60.0
-
-            raise RateLimitError(
-                f"Превышен минутный лимит запросов Gemini API (RPM/TPM). Пауза {retry_delay}с.",
-                retry_delay=retry_delay,
-            ) from e
-
-        # 9. Блокировка контента фильтрами безопасности
-        if "safety" in combined_text or "prompt_feedback" in combined_text or "blocked" in combined_text:
-            raise ContentBlockedError(f"Контент заблокирован политиками безопасности Gemini: {e}") from e
-
-        # 10. Общий fallback
-        raise CHLLMError(f"Ошибка вызова Google GenAI: {type(e).__name__} - {e}") from e
+        handle_gemini_api_error(e)
 
     async def generate(
         self,
-        prompt: str,
+        prompt: str = "",
         system_instruction: str | None = None,
         thinking_level: str | None = None,
         thinking_budget: int | None = None,
         expected_output_tokens: int | None = None,
+        *,
+        contents: Any | None = None,
     ) -> str:
         """Выполняет запрос к Gemini API с динамическим таймаутом и fallback для thinking.
 
@@ -429,10 +371,15 @@ class GoogleGenAIProvider:
             thinking_level: Уровень размышлений (LOW, MEDIUM, HIGH, MINIMAL).
             thinking_budget: Бюджет токенов на размышления (0 для отключения).
             expected_output_tokens: Ожидаемый объем ответа для расчета таймаута.
+            contents: Готовый объект contents (Content или список Part) для мультимодального запроса.
 
         Returns:
             Сгенерированный текст ответа модели.
         """
+        # 0. Проверка изображений в contents до обращения к SDK (включая повтор без thinking)
+        if contents is not None:
+            self._ensure_native_vision_supported(contents)
+
         # 1. Определение параметров thinking
         supports_thinking = model_supports_thinking(self.model)
         eff_level = thinking_level
@@ -453,7 +400,12 @@ class GoogleGenAIProvider:
         )
 
         # 2. Расчет динамического таймаута
-        est_tokens = expected_output_tokens if expected_output_tokens is not None else max(1500, int(len(prompt) / 4.0))
+        if expected_output_tokens is not None:
+            est_tokens = expected_output_tokens
+        elif contents is not None:
+            est_tokens = max(1500, int(_estimate_contents_text_length(contents) / 4.0))
+        else:
+            est_tokens = max(1500, int(len(prompt) / 4.0))
         dynamic_timeout = self.calculate_dynamic_timeout(est_tokens)
 
         # 3. Вызов API с автоматическим повтором при сбое thinking
@@ -462,7 +414,7 @@ class GoogleGenAIProvider:
                 response = await asyncio.wait_for(
                     self._client.aio.models.generate_content(
                         model=self.model,
-                        contents=prompt,
+                        contents=contents if contents is not None else prompt,
                         config=config,
                     ),
                     timeout=dynamic_timeout,
@@ -482,7 +434,7 @@ class GoogleGenAIProvider:
                     response = await asyncio.wait_for(
                         self._client.aio.models.generate_content(
                             model=self.model,
-                            contents=prompt,
+                            contents=contents if contents is not None else prompt,
                             config=fallback_config,
                         ),
                         timeout=dynamic_timeout,
@@ -491,39 +443,172 @@ class GoogleGenAIProvider:
                     raise call_err
 
             # 4. Проверка блокировки или пустого ответа
-            if not response or not getattr(response, "text", None):
+            response_text = getattr(response, "text", None) if response is not None else None
+            if not response or response_text is None or (isinstance(response_text, str) and not response_text.strip()):
                 feedback = getattr(response, "prompt_feedback", None)
+                finish_reason = _get_gemini_finish_reason(response)
                 if feedback:
-                    block_msg = f"Ответ от Gemini пустой. Фидбек безопасности: {feedback}"
-                else:
-                    block_msg = "Ответ от Gemini пустой."
-                raise ContentBlockedError(block_msg)
+                    raise ContentBlockedError(f"Ответ от Gemini пустой. Фидбек безопасности: {feedback}")
+                blocking_reasons = {
+                    "SAFETY",
+                    "PROHIBITED_CONTENT",
+                    "BLOCKLIST",
+                    "SPII",
+                    "IMAGE_SAFETY",
+                    "RECITATION",
+                    "MODEL_ARMOR",
+                    "IMAGE_PROHIBITED_CONTENT",
+                    "IMAGE_RECITATION",
+                }
+                if finish_reason is not None and finish_reason.upper() in blocking_reasons:
+                    raise ContentBlockedError(
+                        f"Ответ от Gemini заблокирован фильтром безопасности (finish_reason={finish_reason})."
+                    )
+                content_length = len(response_text) if isinstance(response_text, str) else 0
+                raise EmptyResponseError(
+                    f"Ответ от Gemini пустой (finish_reason={finish_reason}, content_length={content_length}).",
+                    finish_reason=finish_reason,
+                    content_length=content_length,
+                    raw_fragment=_build_gemini_raw_fragment(response),
+                    provider="google_genai",
+                )
 
-            return str(response.text)
+            return str(response_text)
 
         except Exception as e:
             self.handle_api_error(e)
+
+    def _ensure_vision_supported(self, messages: Sequence[Mapping[str, Any]]) -> None:
+        """Проверяет, допустимы ли изображения в сообщениях при ``supports_vision=False``.
+
+        Args:
+            messages: Сообщения с ролями и контентом.
+
+        Raises:
+            UnsupportedCapabilityError: Если в сообщениях есть изображения, а модель их не поддерживает.
+        """
+        if self.supports_vision is not False:
+            return
+        if messages_contain_images(messages):
+            raise UnsupportedCapabilityError(f"Модель '{self.model}' не поддерживает vision/изображения")
+
+    @staticmethod
+    def _field(obj: Any, key: str) -> Any:
+        """Читает поле объекта или словаря (Content/Part или их словарная форма)."""
+        if isinstance(obj, Mapping):
+            return obj.get(key)
+        return getattr(obj, key, None)
+
+    def _ensure_native_vision_supported(self, value: Any) -> None:
+        """Проверяет Content/Part (и их Mapping-формы) на изображения при ``supports_vision=False``.
+
+        Args:
+            value: Content, Part, словарь или список таковых.
+
+        Raises:
+            UnsupportedCapabilityError: Если найден image-фрагмент при запрете vision.
+        """
+        if self.supports_vision is not False:
+            return
+        items = value if isinstance(value, list) else [value]
+        for item in items:
+            parts = self._field(item, "parts") or [item]
+            for part in parts:
+                for blob_attr in ("inline_data", "inlineData", "file_data", "fileData"):
+                    blob = self._field(part, blob_attr)
+                    if blob is None:
+                        continue
+                    mime = self._field(blob, "mime_type") or self._field(blob, "mimeType") or ""
+                    if isinstance(mime, str) and mime.startswith("image/"):
+                        raise UnsupportedCapabilityError(f"Модель '{self.model}' не поддерживает vision/изображения")
+
+    def _merge_system_instruction(self, instruction: str | None) -> str | None:
+        """Объединяет инструкцию экземпляра с инструкцией запроса, не теряя первую.
+
+        Args:
+            instruction: Системная инструкция, переданная в запросе.
+
+        Returns:
+            Объединённая инструкция или None, если обе отсутствуют.
+        """
+        parts = [part for part in (self.system_instruction, instruction) if part]
+        return "\n\n".join(parts) if parts else None
+
+    async def _generate_from_messages(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        system_instruction: str | None = None,
+    ) -> str:
+        """Преобразует сообщения Chat API в contents Gemini и выполняет запрос.
+
+        Сообщения с ролью ``system`` извлекаются в параметр ``system_instruction``
+        и не передаются как пользовательский текст.
+
+        Args:
+            messages: Сообщения с ролями и контентом.
+            system_instruction: Системная инструкция из параметров запроса.
+
+        Returns:
+            Строковый ответ модели.
+        """
+        self._ensure_vision_supported(messages)
+        message_system, dialog = split_gemini_system_instruction(messages)
+        parts = [part for part in (str(system_instruction) if system_instruction else None, message_system) if part]
+        merged_system = self._merge_system_instruction("\n\n".join(parts) if parts else None)
+        contents = build_gemini_contents_from_messages(dialog)
+        if not contents:
+            return await self.generate("", system_instruction=merged_system)
+        return await self.generate(contents=contents, system_instruction=merged_system)
 
     async def execute(self, data: object) -> str:
         """Выполняет запрос к LLM в рамках протокола LLMProvider.
 
         Args:
-            data: Данные запроса (строка, список или словарь).
+            data: Строка, список сообщений, словарь или structured-контент Gemini.
 
         Returns:
             Строковый ответ модели.
         """
-        prompt: str
         if isinstance(data, str):
-            prompt = data
-        elif isinstance(data, list):
-            prompt = "\n".join(str(item) for item in data)
-        elif isinstance(data, dict):
-            prompt = str(data.get("prompt") or data.get("content") or data.get("messages") or data)
-        else:
-            prompt = str(data)
-
-        return await self.generate(prompt)
+            return await self.generate(data)
+        if isinstance(data, list):
+            if not data:
+                return await self.generate("")
+            if all(isinstance(item, str) for item in data):
+                return await self.generate("\n".join(data))
+            if all(isinstance(item, dict) for item in data):
+                return await self._generate_from_messages(data)
+            coerced_list = coerce_gemini_contents(data)
+            if coerced_list is not None:
+                self._ensure_native_vision_supported(coerced_list)
+                return await self.generate(contents=coerced_list)
+            raise InvalidRequestError(
+                "Список данных должен состоять только из строк, словарей сообщений или Content/Part Gemini."
+            )
+        if isinstance(data, dict):
+            if isinstance(data.get("messages"), list):
+                messages_data = data["messages"]
+                if not all(isinstance(item, Mapping) for item in messages_data):
+                    raise InvalidRequestError("Список messages должен состоять только из словарей сообщений.")
+                sys_prompt = data.get("system_instruction") or data.get("system_prompt")
+                return await self._generate_from_messages(messages_data, system_instruction=sys_prompt)
+            if "role" in data and "content" in data:
+                sys_prompt = data.get("system_instruction") or data.get("system_prompt")
+                message_data = {
+                    key: value for key, value in data.items() if key not in ("system_instruction", "system_prompt")
+                }
+                return await self._generate_from_messages(
+                    [message_data], system_instruction=str(sys_prompt) if sys_prompt else None
+                )
+            prompt = str(data.get("prompt") or data.get("content") or data)
+            sys_prompt = data.get("system_instruction") or data.get("system_prompt")
+            merged = self._merge_system_instruction(str(sys_prompt) if sys_prompt else None)
+            return await self.generate(prompt, system_instruction=merged)
+        coerced = coerce_gemini_contents(data)
+        if coerced is not None:
+            self._ensure_native_vision_supported(coerced)
+            return await self.generate(contents=coerced)
+        return await self.generate(str(data))
 
     def pack_single_prompt(self, prompt: str) -> str:
         """Упаковывает строку промпта в формат запроса Gemini.
@@ -535,6 +620,18 @@ class GoogleGenAIProvider:
             Строка промпта.
         """
         return prompt
+
+    def pack_multimodal_prompt(self, prompt: str, images: Sequence[ImageInput]) -> Any:
+        """Упаковывает промпт и изображения в Content Gemini.
+
+        Args:
+            prompt: Текст промпта.
+            images: Последовательность изображений.
+
+        Returns:
+            Объект types.Content с ролью user и частями Part.
+        """
+        return build_gemini_content(prompt, images)
 
     async def check_connection(self) -> tuple[bool, str]:
         """Проверяет соединение с API и валидность ключа/модели.

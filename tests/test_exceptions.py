@@ -1,5 +1,6 @@
 from chllm.exceptions import (
     CHLLMError,
+    EmptyResponseError,
     QuotaExceededError,
     RateLimitError,
     ServiceUnavailableError,
@@ -23,3 +24,20 @@ def test_rate_limit_error_has_retry_delay():
 def test_default_retry_delay():
     error = RateLimitError("Limit")
     assert error.retry_delay == 60.0  # Значение по умолчанию
+
+
+def test_empty_response_error_diagnostics():
+    """Проверка полей диагностики EmptyResponseError."""
+    error = EmptyResponseError(
+        "Ответ модели пуст",
+        finish_reason="length",
+        content_length=0,
+        raw_fragment="reasoning_content=...",
+        provider="router",
+    )
+
+    assert issubclass(EmptyResponseError, CHLLMError)
+    assert error.finish_reason == "length"
+    assert error.content_length == 0
+    assert error.raw_fragment == "reasoning_content=..."
+    assert error.provider == "router"

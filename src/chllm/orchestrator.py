@@ -17,35 +17,105 @@ if TYPE_CHECKING:
     from .skills.registry import SkillRegistry
     from .triggers.registry import TriggerRegistry
 
+from ._logging import setup_logger
 from .exceptions import (
     ContentBlockedError,
+    EmptyResponseError,
+    InvalidRequestError,
     ParsingError,
     ProxyConnectionError,
     RateLimitError,
     ServiceUnavailableError,
+    UnsupportedCapabilityError,
 )
+from .multimodal import ImageInput, normalize_image
 from .utils import split_batch
 
 T = TypeVar("T")
 
-try:
-    from chutils.logger import setup_logger
-except ImportError:
-    import logging  # chutils: ignore[ChutilsIntegrationRule]
-
-    def setup_logger(name: str = "chllm") -> Any:
-        """Создает резервный логгер, если chutils не установлен.
-
-        Args:
-            name: Имя логгера.
-
-        Returns:
-            Экземпляр стандартного логгера.
-        """
-        return logging.getLogger(name)
-
-
 logger = setup_logger(__name__)
+
+
+def _is_message_history(data: object) -> bool:
+    """Проверяет, является ли список историей сообщений Chat API (неделимой).
+
+    Отличает сообщения от произвольных словарей-записей батча по полям
+    ``role`` и ``content``.
+
+    Args:
+        data: Данные запроса.
+
+    Returns:
+        True, если data — непустой список словарей-сообщений Chat API.
+    """
+    if not isinstance(data, list) or not data:
+        return False
+    valid_roles = {"system", "user", "assistant", "tool", "developer"}
+    return all(
+        isinstance(item, Mapping)
+        and "role" in item
+        and "content" in item
+        and str(item["role"]).strip().lower() in valid_roles
+        for item in data
+    )
+
+
+def _extract_text_from_result(result: Any) -> str:
+    """Извлекает текстовое содержимое из ответа провайдера.
+
+    Args:
+        result: Ответ провайдера (строка, словарь или объект).
+
+    Returns:
+        Текстовое содержимое ответа или пустая строка, если текст не найден.
+    """
+    if isinstance(result, str):
+        return result
+
+    def _get_field(obj: Any, fields: Sequence[str]) -> Any:
+        for field in fields:
+            if isinstance(obj, dict):
+                if field in obj:
+                    return obj[field]
+                continue
+
+            # Если это Mock-объект из unittest.mock
+            if hasattr(obj, "_mock_children"):
+                # Проверяем явно назначенные атрибуты у Mock
+                if field in getattr(obj, "_mock_children", {}) or field in getattr(obj, "__dict__", {}):
+                    val = getattr(obj, field)
+                    if not (hasattr(val, "_mock_return_value") and val._mock_name and not isinstance(val, str)):
+                        return val
+                    if isinstance(val, (str, int, float, list, dict)):
+                        return val
+                continue
+
+            if hasattr(obj, field):
+                val = getattr(obj, field, None)
+                if val is not None:
+                    return val
+        return None
+
+    text_fields = ("translated_text", "text", "content", "message", "result", "output")
+    container_fields = ("batch", "items", "data", "results", "translations")
+
+    # Проверяем, является ли result контейнером (объект или dict)
+    for c_field in container_fields:
+        container = _get_field(result, [c_field])
+        if container and isinstance(container, (list, tuple)) and len(container) > 0:
+            first_item = container[0]
+            if isinstance(first_item, str):
+                return first_item
+            val = _get_field(first_item, text_fields)
+            if val is not None:
+                return str(val)
+
+    # Совместимость с одиночными объектами-ответами
+    single_val = _get_field(result, text_fields)
+    if single_val is not None:
+        return str(single_val)
+
+    return ""
 
 
 class LLMProvider(Protocol):
@@ -54,8 +124,24 @@ class LLMProvider(Protocol):
     async def execute(self, data: object) -> object:
         """Выполняет один запрос к LLM (батч или одиночный).
 
+        Встроенные провайдеры придерживаются единой семантики для следующих форм ``data``:
+
+        - ``str`` — одиночный пользовательский промпт;
+        - ``list[str]`` — строки склеиваются через ``"\\n"`` в один промпт;
+        - ``list[dict]`` — готовый список сообщений Chat API (роль + контент);
+        - ``dict`` с ``messages`` (списком сообщений) и опциональными
+          ``system_instruction`` / ``system_prompt`` — системное сообщение добавляется первым;
+        - ``dict`` с ``role`` и ``content`` — одно сообщение;
+        - ``dict`` с ``prompt`` или ``content`` и опциональными
+          ``system_instruction`` / ``system_prompt``;
+        - прочие объекты — приводятся к строке пользовательского сообщения.
+
+        Провайдеры вправе принимать дополнительные формы (например, ``types.Content`` у Gemini).
+        Списки со смешанными или неподдерживаемыми типами элементов приводят к
+        :class:`InvalidRequestError`.
+
         Args:
-            data: Данные запроса.
+            data: Данные запроса в одной из поддерживаемых форм.
 
         Returns:
             Ответ от LLM провайдера.
@@ -68,6 +154,21 @@ class LLMProvider(Protocol):
 
         Args:
             prompt: Текст промпта.
+
+        Returns:
+            Упакованный объект запроса для провайдера.
+        """
+
+
+class MultimodalLLMProvider(LLMProvider, Protocol):
+    """Интерфейс для провайдеров LLM с поддержкой мультимодального ввода."""
+
+    def pack_multimodal_prompt(self, prompt: str, images: Sequence[ImageInput]) -> object:
+        """Упаковывает текст и изображения в формат запроса провайдера.
+
+        Args:
+            prompt: Текст промпта.
+            images: Изображения для запроса.
 
         Returns:
             Упакованный объект запроса для провайдера.
@@ -118,77 +219,45 @@ class Orchestrator:
         """
         return await self._execute_with_retries(data)
 
-    async def execute_single(self, prompt: str) -> str:
+    async def execute_single(
+        self,
+        prompt: str,
+        *,
+        images: Sequence[ImageInput] | None = None,
+    ) -> str:
         """Выполняет одиночный запрос к ИИ и возвращает строковый ответ.
 
         Библиотека не знает о структуре данных приложения, поэтому делегирует
-        упаковку промпта провайдеру через pack_single_prompt.
+        упаковку промпта провайдеру через pack_single_prompt или
+        pack_multimodal_prompt при наличии изображений.
 
         Args:
             prompt: Текст промпта для отправки в модель.
+            images: Последовательность изображений (bytes, путь, data URL или base64).
 
         Returns:
             Текстовый ответ модели.
+
+        Raises:
+            UnsupportedCapabilityError: Если провайдер не поддерживает изображения.
+            CHLLMError: Ошибки вызова провайдера пробрасываются без подавления.
         """
-        if not prompt:
+        if not prompt and not images:
             return ""
 
-        # Провайдер сам знает, как превратить строку в нужный ему объект
-        request_data = self._provider.pack_single_prompt(prompt)
+        if images:
+            packer = getattr(self._provider, "pack_multimodal_prompt", None)
+            if not callable(packer) or getattr(self._provider, "supports_vision", None) is False:
+                raise UnsupportedCapabilityError(
+                    f"Провайдер '{type(self._provider).__name__}' не поддерживает vision/изображения"
+                )
+            request_data = packer(prompt, images)
+        else:
+            # Провайдер сам знает, как превратить строку в нужный ему объект
+            request_data = self._provider.pack_single_prompt(prompt)
 
-        try:
-            result = await self.execute(request_data)
-
-            if isinstance(result, str):
-                return result
-
-            def _get_field(obj: Any, fields: Sequence[str]) -> Any:
-                for field in fields:
-                    if isinstance(obj, dict):
-                        if field in obj:
-                            return obj[field]
-                        continue
-
-                    # Если это Mock-объект из unittest.mock
-                    if hasattr(obj, "_mock_children"):
-                        # Проверяем явно назначенные атрибуты у Mock
-                        if field in getattr(obj, "_mock_children", {}) or field in getattr(obj, "__dict__", {}):
-                            val = getattr(obj, field)
-                            if not (hasattr(val, "_mock_return_value") and val._mock_name and not isinstance(val, str)):
-                                return val
-                            if isinstance(val, (str, int, float, list, dict)):
-                                return val
-                        continue
-
-                    if hasattr(obj, field):
-                        val = getattr(obj, field, None)
-                        if val is not None:
-                            return val
-                return None
-
-            text_fields = ("translated_text", "text", "content", "message", "result", "output")
-            container_fields = ("batch", "items", "data", "results", "translations")
-
-            # Проверяем, является ли result контейнером (объект или dict)
-            for c_field in container_fields:
-                container = _get_field(result, [c_field])
-                if container and isinstance(container, (list, tuple)) and len(container) > 0:
-                    first_item = container[0]
-                    if isinstance(first_item, str):
-                        return first_item
-                    val = _get_field(first_item, text_fields)
-                    if val is not None:
-                        return str(val)
-
-            # Совместимость с одиночными объектами-ответами
-            single_val = _get_field(result, text_fields)
-            if single_val is not None:
-                return str(single_val)
-
-            return ""
-        except Exception as e:
-            self._logger.error("Ошибка при выполнении одиночного запроса: %s", e)
-            return ""
+        result = await self.execute(request_data)
+        return _extract_text_from_result(result)
 
     async def execute_structured(
         self,
@@ -199,6 +268,7 @@ class Orchestrator:
         container_key: str | None = None,
         container_keys: str | Sequence[str] | None = None,
         field_aliases: Mapping[str, str] | None = None,
+        images: Sequence[ImageInput] | None = None,
     ) -> list[T]:
         """Выполняет структурированный запрос с автоматическим циклом самоисправления (Self-Correction).
 
@@ -212,22 +282,55 @@ class Orchestrator:
             container_key: Имя целевого контейнера (если есть).
             container_keys: Список допустимых ключей контейнера.
             field_aliases: Маппинг алиасов полей.
+            images: Последовательность изображений (bytes, путь, data URL или base64).
 
         Returns:
             Список валидированных объектов целевой модели.
 
         Raises:
-            ParsingError: Если после всех попыток коррекции не удалось получить валидные данные.
+            ParsingError: Если после всех попыток коррекции не удалось получить валидные данные,
+                а также сразу при пустом ответе модели (без self-correction).
+            UnsupportedCapabilityError: Если провайдер не поддерживает изображения.
+            CHLLMError: Ошибки вызова провайдера пробрасываются без self-correction.
         """
         from .parser import RobustLLMParser
 
         parser = RobustLLMParser(logger=self._logger)
         current_prompt = prompt
         last_response_text = ""
+        if images:
+            # Сначала проверяем возможность провайдера, чтобы не читать изображения
+            # для провайдеров с supports_vision=False.
+            packer = getattr(self._provider, "pack_multimodal_prompt", None)
+            if not callable(packer) or getattr(self._provider, "supports_vision", None) is False:
+                raise UnsupportedCapabilityError(
+                    f"Провайдер '{type(self._provider).__name__}' не поддерживает vision/изображения"
+                )
+            # Снимок изображений на весь цикл самоисправления: файлы читаются один раз.
+            # Каждый элемент нормализуется отдельно, чтобы нестандартное изображение
+            # (которое может интерпретировать сам провайдер) не отменяло снимок остальных.
+            snapshot: list[ImageInput] = []
+            for image in images:
+                try:
+                    snapshot.append(normalize_image(image))
+                except (InvalidRequestError, OSError):
+                    snapshot.append(image)
+            images = tuple(snapshot)
 
         for correction_attempt in range(max_correction_retries + 1):
-            response_text = await self.execute_single(current_prompt)
+            try:
+                response_text = await self.execute_single(current_prompt, images=images)
+            except EmptyResponseError as exc:
+                raise ParsingError(
+                    f"Ответ модели пуст (finish_reason={exc.finish_reason}, длина контента={exc.content_length}). {exc}"
+                ) from exc
             last_response_text = response_text
+
+            if not response_text.strip():
+                raise ParsingError(
+                    "Ответ модели пуст (длина 0). Не удалось распарсить валидные элементы модели "
+                    f"{getattr(response_model, '__name__', str(response_model))}."
+                )
 
             items = parser.parse_items(
                 response_text,
@@ -272,8 +375,9 @@ class Orchestrator:
 
             except ContentBlockedError:
                 # Если контент заблокирован, ретраи бессмысленны,
-                # пробуем поделить батч, если это список.
-                if isinstance(data, list) and len(data) > 1:
+                # пробуем поделить батч, если это список независимых элементов,
+                # но не историю сообщений Chat API и не единый промпт провайдера.
+                if self._can_split_list(data):
                     self._logger.warning("Контент заблокирован. Пробую разделить батч.")
                     return await self._split_and_execute(data)
                 raise
@@ -316,6 +420,24 @@ class Orchestrator:
 
         if last_error:
             raise last_error
+
+    def _can_split_list(self, data: object) -> bool:
+        """Определяет, можно ли делить список как батч независимых задач.
+
+        Учитывает семантику провайдера: встроенные провайдеры склеивают
+        ``list[str]`` в единый промпт и помечены ``supports_batch_lists = False``.
+
+        Args:
+            data: Данные запроса.
+
+        Returns:
+            True, если список можно разделить на части после блокировки контента.
+        """
+        if not isinstance(data, list) or len(data) <= 1:
+            return False
+        if _is_message_history(data):
+            return False
+        return getattr(self._provider, "supports_batch_lists", True) is not False
 
     async def _split_and_execute(self, batch: list[Any]) -> list[Any]:
         """Рекурсивно делит батч пополам и выполняет части."""

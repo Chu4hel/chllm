@@ -34,6 +34,7 @@ from .exceptions import (
     CliTimeoutError,
     CliToolError,
     ContentBlockedError,
+    EmptyResponseError,
     InvalidRequestError,
     LocationUnsupportedError,
     NoActiveKeysError,
@@ -47,10 +48,12 @@ from .exceptions import (
     SkillError,
     SkillNotFoundError,
     SkillValidationError,
+    UnsupportedCapabilityError,
 )
 from .masking import ContentMasker, MaskedResult, MaskingPreset, MaskingPresets
 from .metrics import TokenCounter, UsageMetrics
-from .orchestrator import AgentOrchestrator, LLMProvider, Orchestrator, RetryStrategy
+from .multimodal import ImageInput
+from .orchestrator import AgentOrchestrator, LLMProvider, MultimodalLLMProvider, Orchestrator, RetryStrategy
 from .parser import RobustLLMParser, ToolCall
 from .providers import (
     GeminiThinkingConfig,
@@ -63,6 +66,7 @@ from .providers import (
     OpenAIRouterProvider,
     RotationStrategy,
     model_supports_thinking,
+    model_supports_vision,
 )
 from .skills import (
     FileSystemSkillSource,
@@ -107,6 +111,7 @@ __all__ = [
     "ContextBuilder",
     "ContextItem",
     "ConversationPool",
+    "EmptyResponseError",
     "FewShotExample",
     "FileSystemSkillSource",
     "FileTaskQueue",
@@ -119,6 +124,7 @@ __all__ = [
     "ISessionStorage",
     "ISkillSource",
     "ITaskQueue",
+    "ImageInput",
     "InMemorySessionStorage",
     "InMemorySkillSource",
     "InteractiveTaskQueue",
@@ -132,6 +138,7 @@ __all__ = [
     "MaskedResult",
     "MaskingPreset",
     "MaskingPresets",
+    "MultimodalLLMProvider",
     "NoActiveKeysError",
     "OpenAICompatibleProvider",
     "OpenAIRouterProvider",
@@ -162,9 +169,11 @@ __all__ = [
     "TokenCounter",
     "ToolCall",
     "TriggerRegistry",
+    "UnsupportedCapabilityError",
     "UsageMetrics",
     "build_step_limit_instruction",
     "compress_history_messages",
     "mask_proxy_url",
     "model_supports_thinking",
+    "model_supports_vision",
 ]

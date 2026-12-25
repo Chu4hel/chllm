@@ -5,11 +5,13 @@
 
 from .agentic import AgenticError, SessionNotFoundError, SessionTimeoutError
 from .base import CHLLMError
+from .capabilities import UnsupportedCapabilityError
 from .parsing import InvalidRequestError, ParsingError
 from .pool import NoActiveKeysError
 from .provider import (
     AuthenticationError,
     ContentBlockedError,
+    EmptyResponseError,
     LocationUnsupportedError,
     ProxyConnectionError,
     QuotaExceededError,
@@ -28,6 +30,7 @@ __all__ = [
     "CliTimeoutError",
     "CliToolError",
     "ContentBlockedError",
+    "EmptyResponseError",
     "InvalidRequestError",
     "LocationUnsupportedError",
     "NoActiveKeysError",
@@ -41,4 +44,5 @@ __all__ = [
     "SkillError",
     "SkillNotFoundError",
     "SkillValidationError",
+    "UnsupportedCapabilityError",
 ]

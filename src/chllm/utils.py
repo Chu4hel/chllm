@@ -45,3 +45,18 @@ def mask_proxy_url(proxy_url: str | None) -> str:
     except Exception:
         pass
     return proxy_url
+
+
+try:
+    from chutils.time import utc_now
+except ImportError:
+    from datetime import UTC, datetime
+    from time import time
+
+    def utc_now() -> datetime:
+        """Возвращает текущее время в UTC (fallback без chutils).
+
+        Returns:
+            Текущее время с информацией о часовом поясе UTC.
+        """
+        return datetime.fromtimestamp(time(), tz=UTC)

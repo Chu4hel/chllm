@@ -1,51 +1,17 @@
 """Файловый буфер задач для взаимодействия с AI-ассистентом (Zero-API режим)."""
 
 import asyncio
-import contextlib
 import json
-import os
 import shutil
-import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-try:
-    from chutils.logger import setup_logger
-except ImportError:
-    import logging
-
-    def setup_logger(name: str = "chllm") -> Any:
-        """Создает резервный логгер, если chutils не установлен."""
-        return logging.getLogger(name)
-
+from .._fs import atomic_write, ensure_dir
+from .._logging import setup_logger
 
 logger = setup_logger("chllm.buffer")
-
-
-def _ensure_dir(path: Path | str) -> Path:
-    """Гарантирует существование директории."""
-    p = Path(path)
-    p.mkdir(parents=True, exist_ok=True)
-    return p
-
-
-def _atomic_write(path: Path | str, content: str, encoding: str = "utf-8") -> None:
-    """Атомарно записывает текст в файл через временный файл."""
-    target = Path(path)
-    _ensure_dir(target.parent)
-    dir_path = target.parent
-    fd, tmp_path = tempfile.mkstemp(dir=dir_path, prefix=f".tmp_{target.name}_")
-    try:
-        with open(fd, "w", encoding=encoding) as f:
-            f.write(content)
-        os.replace(tmp_path, target)
-    except Exception:
-        if os.path.exists(tmp_path):
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
-        raise
 
 
 class FileTaskQueue:
@@ -72,8 +38,8 @@ class FileTaskQueue:
         self.archive_days = archive_days
         self.purge_days = purge_days
 
-        _ensure_dir(self.inbox_dir)
-        _ensure_dir(self.outbox_dir)
+        ensure_dir(self.inbox_dir)
+        ensure_dir(self.outbox_dir)
         self.cleanup_stale_outbox()
 
     def clear_response(self, task_id: str) -> None:
@@ -114,7 +80,7 @@ class FileTaskQueue:
         }
 
         json_path = self.inbox_dir / f"{task_id}.json"
-        _atomic_write(
+        atomic_write(
             json_path,
             json.dumps(task_data, ensure_ascii=False, indent=2, default=str),
             encoding="utf-8",
@@ -122,7 +88,7 @@ class FileTaskQueue:
 
         md_path = self.inbox_dir / f"{task_id}.md"
         md_content = self.render_task_markdown(task_id, task_type, payload)
-        _atomic_write(md_path, md_content, encoding="utf-8")
+        atomic_write(md_path, md_content, encoding="utf-8")
 
         logger.info(
             "Задача %s (%s) отправлена в буфер агента: %s",
@@ -359,7 +325,7 @@ class FileTaskQueue:
                 try:
                     mtime = item.stat().st_mtime
                     if mtime < archive_threshold:
-                        _ensure_dir(self.archive_dir)
+                        ensure_dir(self.archive_dir)
                         shutil.move(str(item), str(self.archive_dir / item.name))
                         counts["archived"] += 1
                         logger.info("Файл %s перемещен в архив outbox", item.name)

@@ -6,40 +6,17 @@ vLLM, LiteLLM, Ollama, LocalAI и удаленным OpenAI-совместимы
 
 from __future__ import annotations
 
-import asyncio
-import logging  # chutils: ignore[ChutilsIntegrationRule]
-import re
 import urllib.parse
 import uuid
+from collections.abc import Mapping, Sequence
 from typing import Any, NoReturn
 
-from ..exceptions import (
-    AuthenticationError,
-    CHLLMError,
-    ContentBlockedError,
-    LocationUnsupportedError,
-    ProxyConnectionError,
-    QuotaExceededError,
-    RateLimitError,
-    ServiceUnavailableError,
-)
+from .._logging import setup_logger
+from ..exceptions import ContentBlockedError, EmptyResponseError, InvalidRequestError, UnsupportedCapabilityError
 from ..metrics import UsageMetrics
+from ..multimodal import ImageInput, build_openai_multimodal_messages, messages_contain_images
 from ..utils import mask_proxy_url
-
-try:
-    from chutils.logger import setup_logger
-except ImportError:
-
-    def setup_logger(name: str = "chllm.providers.router") -> Any:
-        """Создает резервный логгер, если chutils не установлен.
-
-        Args:
-            name: Имя логгера.
-
-        Returns:
-            Экземпляр логгера logging.Logger.
-        """
-        return logging.getLogger(name)
+from .error_handling import build_openai_raw_fragment, build_response_fragment, handle_openai_api_error
 
 
 class OpenAIRouterProvider:
@@ -48,6 +25,9 @@ class OpenAIRouterProvider:
     Реализует управление сессиями BLG (Browser LLM Gateway), пулы соединений,
     извлечение метрик UsageMetrics и интеллектуальный разбор кодов ошибок HTTP.
     """
+
+    # Список строк трактуется как единый промпт (склейка через "\n"), а не батч задач.
+    supports_batch_lists = False
 
     def __init__(
         self,
@@ -66,6 +46,7 @@ class OpenAIRouterProvider:
         extra_headers: dict[str, str] | None = None,
         extra_payload: dict[str, Any] | None = None,
         logger: Any | None = None,
+        supports_vision: bool | None = None,
     ) -> None:
         """Инициализирует OpenAIRouterProvider.
 
@@ -85,6 +66,7 @@ class OpenAIRouterProvider:
             extra_headers: Дополнительные HTTP-заголовки.
             extra_payload: Дополнительные поля тела запроса.
             logger: Пользовательский логгер.
+            supports_vision: Явный признак поддержки изображений (None — не задан).
         """
         self.base_url = base_url.strip().rstrip("/")
         self.model = model
@@ -100,6 +82,7 @@ class OpenAIRouterProvider:
         self.extra_payload = extra_payload or {}
         self.logger = logger or setup_logger("chllm.providers.router")
         self.last_usage: UsageMetrics | None = None
+        self.supports_vision = supports_vision
 
         if is_blg is not None:
             self.is_blg = is_blg
@@ -217,6 +200,8 @@ class OpenAIRouterProvider:
     def handle_api_error(self, e: BaseException) -> NoReturn:
         """Разбирает ошибки сети, прокси и HTTP-статусов роутера.
 
+        Делегирует общую классификацию в ``handle_openai_api_error``.
+
         Args:
             e: Исходное исключение.
 
@@ -233,143 +218,16 @@ class OpenAIRouterProvider:
         Returns:
             Ничего не возвращает (всегда возбуждает типизированное исключение NoReturn).
         """
-        # 1. Если это таймаут или прерывание запроса
-        if isinstance(e, (asyncio.TimeoutError, TimeoutError, asyncio.CancelledError)):
-            raise ProxyConnectionError(f"Таймаут или прерывание запроса к роутеру: {type(e).__name__}") from e
-
-        # 2. Если уже типизированная ошибка библиотеки
-        if isinstance(
-            e,
-            (
-                RateLimitError,
-                QuotaExceededError,
-                ServiceUnavailableError,
-                LocationUnsupportedError,
-                ProxyConnectionError,
-                ContentBlockedError,
-                AuthenticationError,
-            ),
-        ):
-            raise e
-
-        # 3. Разворачивание причин
-        root_error: BaseException = e
-        visited: set[int] = {id(root_error)}
-        while True:
-            candidate = root_error.__cause__ or root_error.__context__
-            if candidate is None or id(candidate) in visited:
-                break
-            visited.add(id(candidate))
-            root_error = candidate
-
-        error_type_name = type(e).__name__.lower()
-        root_type_name = type(root_error).__name__.lower()
-        error_str = str(e).lower()
-        root_str = str(root_error).lower()
-        combined_text = f"{error_str} {root_str}"
-
-        # 4. Сетевые ошибки httpx и сокетов
-        net_signatures = (
-            "readerror",
-            "timeoutexception",
-            "connecterror",
-            "proxyerror",
-            "networkerror",
-            "remoteprotocolerror",
-            "connectionreseterror",
-            "connectionrefusederror",
-        )
-        if (
-            any(sig in error_type_name for sig in net_signatures)
-            or any(sig in root_type_name for sig in net_signatures)
-            or "server disconnected without sending a response" in combined_text
-        ):
-            msg = f"Ошибка связи с роутером/сервером: {type(root_error).__name__} - {root_error!s}"
-            raise ProxyConnectionError(msg) from e
-
-        # 5. Обработка HTTPStatusError от httpx
-        resp_obj = getattr(e, "response", None)
-        status_code = getattr(resp_obj, "status_code", None)
-        response_text = ""
-        if resp_obj is not None and hasattr(resp_obj, "text"):
-            response_text = str(resp_obj.text)
-        resp_lower = response_text.lower()
-        full_text = f"{combined_text} {resp_lower}"
-
-        # 5.1 Геолокация
-        if "user location is not supported" in full_text:
-            raise LocationUnsupportedError(f"Заблокировано по геолокации роутера: {response_text}") from e
-
-        # 5.2 Ошибки авторизации (401, 403, требование авторизации)
-        if status_code in (401, 403) or "требуют авторизации" in full_text or "unauthorized" in full_text:
-            raise AuthenticationError(f"Ошибка авторизации роутера ({status_code}): {response_text}") from e
-
-        # 5.3 Недоступность сервера / шлюза (500, 502, 503, 504)
-        if status_code in (500, 502, 503, 504) or any(
-            kw in full_text for kw in ["bad gateway", "gateway timeout", "service unavailable", "overloaded"]
-        ):
-            retry_delay = 30.0
-            match = re.search(r'["\']?retryDelay["\']?:\s*["\']?(\d+(?:\.\d+)?)s?["\']?', full_text, re.IGNORECASE)
-            if match:
-                try:
-                    retry_delay = float(match.group(1))
-                except ValueError:
-                    retry_delay = 30.0
-            raise ServiceUnavailableError(
-                f"Роутер/шлюз временно недоступен ({status_code}): {response_text}. Повтор через {retry_delay}с.",
-                retry_delay=retry_delay,
-            ) from e
-
-        # 5.4 Превышение лимитов (429 / RPM vs Суточная квота)
-        retry_delay_match = re.search(
-            r'["\']?retryDelay["\']?:\s*["\']?(\d+(?:\.\d+)?)s?["\']?', full_text, re.IGNORECASE
-        )
-        quota_keywords = (
-            "per day",
-            "daily quota",
-            "day quota",
-            "исчерпали квоту",
-            "исчерпана квота",
-            "исчерпан",
-            "quota exceeded",
-            "free tier quota exhausted",
-        )
-        is_daily_quota = (
-            any(kw in full_text for kw in quota_keywords)
-            and retry_delay_match is None
-            and "rate limit" not in full_text
-        )
-
-        if is_daily_quota:
-            raise QuotaExceededError(f"Исчерпана суточная квота роутера: {response_text}") from e
-
-        if status_code == 429 or "rate limit" in full_text or "too many requests" in full_text:
-            retry_delay = 60.0
-            if retry_delay_match:
-                try:
-                    retry_delay = float(retry_delay_match.group(1))
-                except ValueError:
-                    retry_delay = 60.0
-            raise RateLimitError(
-                f"Превышен временный лимит запросов роутера (429). Пауза {retry_delay}с.",
-                retry_delay=retry_delay,
-            ) from e
-
-        # 5.5 Блокировка контента
-        if "content_filter" in full_text or "safety" in full_text or "blocked" in full_text:
-            raise ContentBlockedError(f"Запрос заблокирован фильтром безопасности: {response_text}") from e
-
-        if status_code:
-            raise CHLLMError(f"HTTP ошибка роутера ({status_code}): {response_text}") from e
-
-        raise CHLLMError(f"Неизвестная ошибка роутера: {type(e).__name__} - {e}") from e
+        handle_openai_api_error(e)
 
     async def generate(
         self,
-        prompt: str,
+        prompt: str = "",
         system_instruction: str | None = None,
         thinking_level: str | None = None,
         thinking_budget: int | None = None,
+        *,
+        messages: list[dict[str, Any]] | None = None,
     ) -> str:
         """Выполняет запрос генерации текста через OpenAI-совместимый эндпоинт роутера.
 
@@ -378,14 +236,29 @@ class OpenAIRouterProvider:
             system_instruction: Опциональная системная инструкция.
             thinking_level: Уровень размышлений (например, 'medium', 'low', 'off').
             thinking_budget: Бюджет токенов на размышления.
+            messages: Готовый список сообщений Chat API (альтернатива prompt).
 
         Returns:
             Строковый ответ модели.
         """
-        messages: list[dict[str, str]] = []
-        if system_instruction:
-            messages.append({"role": "system", "content": system_instruction})
-        messages.append({"role": "user", "content": prompt})
+        if messages is None:
+            messages = []
+            if system_instruction:
+                messages.append({"role": "system", "content": system_instruction})
+            messages.append({"role": "user", "content": prompt})
+        elif system_instruction:
+            # Не мутируем переданный список и не теряем системную инструкцию.
+            messages = [{"role": "system", "content": system_instruction}, *messages]
+
+        if self.supports_vision is False:
+            if messages_contain_images(messages):
+                raise UnsupportedCapabilityError(f"Модель '{self.model}' не поддерживает vision/изображения")
+            extra_messages = self.extra_payload.get("messages")
+            if isinstance(extra_messages, (list, tuple)):
+                if not all(isinstance(item, Mapping) for item in extra_messages):
+                    raise InvalidRequestError("Список messages должен состоять только из словарей сообщений.")
+                if messages_contain_images(extra_messages):
+                    raise UnsupportedCapabilityError(f"Модель '{self.model}' не поддерживает vision/изображения")
 
         session_id = self._create_request_session_id()
 
@@ -447,12 +320,35 @@ class OpenAIRouterProvider:
 
             choices = data.get("choices", [])
             if not choices:
-                raise ContentBlockedError("Ответ от роутера пустой: отсутствует список choices.")
+                raise EmptyResponseError(
+                    "Ответ от роутера пустой: отсутствует список choices.",
+                    finish_reason=None,
+                    content_length=0,
+                    raw_fragment=build_response_fragment(data),
+                    provider="router",
+                )
 
-            message = choices[0].get("message", {})
-            content = message.get("content", "")
-            if not content:
-                raise ContentBlockedError("Ответ от роутера содержит пустое поле content.")
+            choice = choices[0] if isinstance(choices, list) and isinstance(choices[0], dict) else {}
+            finish_reason_raw = choice.get("finish_reason")
+            finish_reason = str(finish_reason_raw) if finish_reason_raw is not None else None
+            message = choice.get("message")
+            message_data = message if isinstance(message, dict) else {}
+            content = message_data.get("content")
+            content_length = len(content) if isinstance(content, str) else 0
+            if finish_reason and finish_reason.lower() == "content_filter":
+                raise ContentBlockedError(
+                    f"Ответ от роутера заблокирован фильтром безопасности (finish_reason={finish_reason})."
+                )
+            if not content or (isinstance(content, str) and not content.strip()):
+                raw_fragment = build_openai_raw_fragment(message_data if message_data else message)
+                raise EmptyResponseError(
+                    "Ответ от роутера не содержит текста "
+                    f"(finish_reason={finish_reason}, content_length={content_length}).",
+                    finish_reason=finish_reason,
+                    content_length=content_length,
+                    raw_fragment=raw_fragment,
+                    provider="router",
+                )
 
             return str(content)
 
@@ -474,10 +370,33 @@ class OpenAIRouterProvider:
         if isinstance(data, str):
             return await self.generate(data)
         if isinstance(data, list):
-            prompt = "\n".join(str(item) for item in data)
-            return await self.generate(prompt)
+            if not data:
+                return await self.generate("")
+            if all(isinstance(item, dict) for item in data):
+                return await self.generate(messages=data)
+            if all(isinstance(item, str) for item in data):
+                return await self.generate("\n".join(data))
+            raise InvalidRequestError("Список данных должен состоять только из строк или словарей сообщений.")
         if isinstance(data, dict):
-            prompt = str(data.get("prompt") or data.get("content") or data.get("messages") or data)
+            if isinstance(data.get("messages"), list):
+                messages_data = data["messages"]
+                if not all(isinstance(item, Mapping) for item in messages_data):
+                    raise InvalidRequestError("Список messages должен состоять только из словарей сообщений.")
+                sys_prompt = data.get("system_instruction") or data.get("system_prompt")
+                prepared_messages: list[dict[str, Any]] = (
+                    [{"role": "system", "content": str(sys_prompt)}] if sys_prompt else []
+                )
+                prepared_messages.extend(messages_data)
+                return await self.generate(messages=prepared_messages)
+            if "role" in data and "content" in data:
+                sys_prompt = data.get("system_instruction") or data.get("system_prompt")
+                message_data = {
+                    key: value for key, value in data.items() if key not in ("system_instruction", "system_prompt")
+                }
+                if sys_prompt:
+                    return await self.generate(messages=[{"role": "system", "content": str(sys_prompt)}, message_data])
+                return await self.generate(messages=[message_data])
+            prompt = str(data.get("prompt") or data.get("content") or data)
             sys_prompt = data.get("system_instruction") or data.get("system_prompt")
             return await self.generate(prompt, system_instruction=str(sys_prompt) if sys_prompt else None)
         return await self.generate(str(data))
@@ -492,6 +411,18 @@ class OpenAIRouterProvider:
             Строка промпта.
         """
         return prompt
+
+    def pack_multimodal_prompt(self, prompt: str, images: Sequence[ImageInput]) -> object:
+        """Упаковывает промпт и изображения в сообщения Chat API.
+
+        Args:
+            prompt: Текст промпта.
+            images: Последовательность изображений.
+
+        Returns:
+            Список сообщений с content-блоками text и image_url.
+        """
+        return build_openai_multimodal_messages(prompt, images)
 
     async def check_connection(self) -> tuple[bool, str]:
         """Проверяет доступность эндпоинта роутера или моделей.

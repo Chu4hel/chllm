@@ -33,11 +33,19 @@ def test_key_item_lifecycle():
     # Симуляция выхода из кулдауна
     assert item.is_available(now=item.cooldown_until + 1.0) is True
 
-    # Успех
+    # Успех старого запроса не возвращает ключ в ACTIVE до истечения паузы
+    item.mark_success()
+    assert item.status == KeyStatus.COOLDOWN
+    assert item.failure_count == 1
+    assert item.success_count == 1
+
+    # После выхода из кулдауна (пул вызывает _refresh_cooldowns) успех сбрасывает ошибки
+    item.status = KeyStatus.ACTIVE
+    item.cooldown_until = 0.0
     item.mark_success()
     assert item.status == KeyStatus.ACTIVE
     assert item.failure_count == 0
-    assert item.success_count == 1
+    assert item.success_count == 2
 
     # Суточная квота
     item.mark_exhausted(duration_seconds=3600.0)

@@ -1,3 +1,5 @@
+import asyncio
+import contextlib
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -227,3 +229,91 @@ async def test_summarizer_process_text(mock_orchestrator, monkeypatch):
     res = await summarizer.summarize(long_text)
     assert res == "Done"
     assert mock_orchestrator.execute_single.await_count >= 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_on_chunk_error", [True, False])
+async def test_single_chunk_error_respects_fail_on_chunk_error(
+    mock_orchestrator, monkeypatch, fail_on_chunk_error: bool
+):
+    """Ошибка одиночного чанка в Map учитывает fail_on_chunk_error."""
+    config = MapReduceConfig(fail_on_chunk_error=fail_on_chunk_error)
+    processor = HierarchicalProcessor(mock_orchestrator, config=config)
+    monkeypatch.setattr(mock_orchestrator, "execute_single", AsyncMock(side_effect=RuntimeError("boom")))
+
+    if fail_on_chunk_error:
+        with pytest.raises(CHLLMError):
+            await processor.process_chunks(["Only chunk"])
+    else:
+        assert await processor.process_chunks(["Only chunk"]) == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_on_chunk_error", [True, False])
+async def test_refine_single_chunk_error_respects_flag(mock_orchestrator, monkeypatch, fail_on_chunk_error: bool):
+    """Ошибка одиночного чанка в Refine учитывает fail_on_chunk_error."""
+    config = MapReduceConfig(fail_on_chunk_error=fail_on_chunk_error)
+    summarizer = ChainedSummarizer(mock_orchestrator, config=config, chain_mode="refine")
+    monkeypatch.setattr(mock_orchestrator, "execute_single", AsyncMock(side_effect=RuntimeError("boom")))
+
+    if fail_on_chunk_error:
+        with pytest.raises(CHLLMError):
+            await summarizer.summarize_chunks(["Only chunk"])
+    else:
+        assert await summarizer.summarize_chunks(["Only chunk"]) == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_on_chunk_error", [True, False])
+async def test_refine_first_chunk_error_respects_flag(mock_orchestrator, monkeypatch, fail_on_chunk_error: bool):
+    """Ошибка первого чанка в Refine учитывает fail_on_chunk_error и не обрывает цепочку при False."""
+    config = MapReduceConfig(
+        fail_on_chunk_error=fail_on_chunk_error,
+        map_prompt_template="FIRST: {text}",
+        refine_prompt_template="REFINE: prev={previous_summary} new={text}",
+    )
+    summarizer = ChainedSummarizer(mock_orchestrator, config=config, chain_mode="refine")
+
+    async def execute(prompt: str) -> str:
+        if prompt.startswith("FIRST:"):
+            raise RuntimeError("boom")
+        return "Refined"
+
+    monkeypatch.setattr(mock_orchestrator, "execute_single", AsyncMock(side_effect=execute))
+
+    if fail_on_chunk_error:
+        with pytest.raises(CHLLMError):
+            await summarizer.summarize_chunks(["Part A", "Part B"])
+    else:
+        assert await summarizer.summarize_chunks(["Part A", "Part B"]) == "Refined"
+
+
+@pytest.mark.asyncio
+async def test_map_progress_callback_not_awaited_after_cancellation(mock_orchestrator, monkeypatch):
+    """После отмены Map-задачи callback прогресса не запускается и не задерживает отмену."""
+    config = MapReduceConfig(
+        concurrency_limit=2,
+        map_prompt_template="MAP: {text}",
+        reduce_prompt_template="REDUCE: {text}",
+    )
+    processor = HierarchicalProcessor(mock_orchestrator, config=config)
+    started = asyncio.Event()
+    progress_calls: list[tuple[str, int, int]] = []
+
+    async def blocking_execute(prompt: str) -> str:
+        started.set()
+        await asyncio.Event().wait()
+        return ""
+
+    async def blocking_progress(phase: str, current: int, total: int) -> None:
+        progress_calls.append((phase, current, total))
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(mock_orchestrator, "execute_single", blocking_execute)
+    task = asyncio.create_task(processor.process_chunks(["one", "two"], on_progress=blocking_progress))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=1)
+
+    assert progress_calls == []

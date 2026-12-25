@@ -7,18 +7,9 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from .._logging import setup_logger
 from ..parser import RobustLLMParser
 from .domain import AgentTask, AgentTaskStatus, AgentTaskType
-
-try:
-    from chutils.logger import setup_logger
-except ImportError:
-    import logging
-
-    def setup_logger(name: str = "chllm") -> Any:
-        """Создает резервный логгер, если chutils не установлен."""
-        return logging.getLogger(name)
-
 
 logger = setup_logger("chllm.agentic.queue")
 

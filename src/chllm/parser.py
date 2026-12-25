@@ -24,23 +24,7 @@ from ._json_repair import (
     find_matching_list,
     sanitize_json_text,
 )
-
-try:
-    from chutils.logger import setup_logger
-except ImportError:
-    import logging  # chutils: ignore[ChutilsIntegrationRule]
-
-    def setup_logger(name: str = "chllm") -> Any:
-        """Создает резервный логгер, если chutils не установлен.
-
-        Args:
-            name: Имя логгера.
-
-        Returns:
-            Экземпляр стандартного логгера.
-        """
-        return logging.getLogger(name)
-
+from ._logging import setup_logger
 
 logger = setup_logger(__name__)
 

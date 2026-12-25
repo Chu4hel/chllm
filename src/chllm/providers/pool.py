@@ -3,37 +3,92 @@
 from __future__ import annotations
 
 import asyncio
-import logging  # chutils: ignore[ChutilsIntegrationRule]
+import hashlib
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel
 
+from .._logging import setup_logger
 from ..exceptions import (
     AuthenticationError,
+    InvalidRequestError,
     NoActiveKeysError,
     ProxyConnectionError,
     QuotaExceededError,
     RateLimitError,
+    UnsupportedCapabilityError,
 )
+from ..multimodal import ImageInput, MultimodalRequest, messages_contain_images, normalize_image
 from ..orchestrator import LLMProvider
 
-try:
-    from chutils.logger import setup_logger
-except ImportError:
 
-    def setup_logger(name: str = "chllm.providers.pool") -> Any:
-        """Создает резервный логгер, если chutils не установлен.
+def _field(obj: object, key: str) -> object:
+    """Читает поле объекта или словаря."""
+    if isinstance(obj, Mapping):
+        return obj.get(key)
+    return getattr(obj, key, None)
 
-        Args:
-            name: Имя логгера.
 
-        Returns:
-            Экземпляр логгера logging.Logger.
-        """
-        return logging.getLogger(name)
+def _key_log_id(key: str) -> str:
+    """Возвращает безопасный для логов идентификатор ключа без фрагментов секрета."""
+    return f"key-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:8]}"
+
+
+def _part_has_image(part: object) -> bool:
+    """Проверяет inline_data/file_data части (объект или Mapping) на MIME ``image/*``.
+
+    Поддерживает snake_case и camelCase-формы Gemini (``inlineData``/``mimeType``).
+    """
+    for attr in ("inline_data", "file_data", "inlineData", "fileData"):
+        blob = _field(part, attr)
+        if blob is None:
+            continue
+        mime = _field(blob, "mime_type") or _field(blob, "mimeType")
+        if isinstance(mime, str) and mime.startswith("image/"):
+            return True
+    return False
+
+
+def _content_has_image(item: object) -> bool:
+    """Проверяет один элемент запроса (сообщение или Content/Part) на изображения."""
+    if isinstance(item, Mapping):
+        messages = item.get("messages")
+        if isinstance(messages, list):
+            mapping_messages = [message for message in messages if isinstance(message, Mapping)]
+            return messages_contain_images(mapping_messages)
+        parts = item.get("parts")
+        if isinstance(parts, list):
+            return any(_part_has_image(part) for part in parts)
+        if "content" in item:
+            return messages_contain_images([item])
+        return _part_has_image(item)
+    parts_attr = getattr(item, "parts", None)
+    if isinstance(parts_attr, (list, tuple)):
+        return any(_part_has_image(part) for part in parts_attr)
+    return _part_has_image(item)
+
+
+def _data_contains_images(data: object) -> bool:
+    """Проверяет, содержит ли запрос изображения.
+
+    Учитывает отложенный ``MultimodalRequest``, список сообщений Chat API,
+    словарь с ``messages``, одиночное сообщение и нативный контент Gemini
+    (``inline_data``/``file_data`` и camelCase-формы с MIME ``image/*``).
+
+    Args:
+        data: Данные запроса.
+
+    Returns:
+        True, если в запросе есть изображения.
+    """
+    if isinstance(data, MultimodalRequest):
+        return True
+    if isinstance(data, list):
+        return any(_content_has_image(item) for item in data)
+    return _content_has_image(data)
 
 
 class KeyStatus(StrEnum):
@@ -83,25 +138,45 @@ class KeyItem(BaseModel):
     def mark_rate_limited(self, retry_delay: float, message: str = "") -> None:
         """Переводит ключ в состояние кулдауна (429 RPM/TPM).
 
+        Не понижает более строгие состояния BANNED/EXHAUSTED и не сокращает
+        уже установленную более длинную паузу.
+
         Args:
             retry_delay: Задержка в секундах до повторного использования.
             message: Описание причины паузы.
         """
-        self.status = KeyStatus.COOLDOWN
-        self.cooldown_until = time.time() + max(1.0, retry_delay)
         self.failure_count += 1
+        if self.status == KeyStatus.BANNED:
+            return
+        new_until = time.time() + max(1.0, retry_delay)
+        if self.status == KeyStatus.EXHAUSTED:
+            if new_until > self.cooldown_until:
+                self.cooldown_until = new_until
+                self.status_message = message
+            return
+        if self.status == KeyStatus.COOLDOWN and new_until <= self.cooldown_until:
+            return
+        self.status = KeyStatus.COOLDOWN
+        self.cooldown_until = new_until
         self.status_message = message
 
     def mark_exhausted(self, duration_seconds: float = 28800.0, message: str = "") -> None:
         """Переводит ключ в состояние исчерпанной суточной квоты.
 
+        Не понижает BANNED и не сокращает уже установленную более длинную паузу.
+
         Args:
             duration_seconds: Длительность деактивации (по умолчанию 8 часов).
             message: Описание причины.
         """
-        self.status = KeyStatus.EXHAUSTED
-        self.cooldown_until = time.time() + duration_seconds
         self.failure_count += 1
+        if self.status == KeyStatus.BANNED:
+            return
+        new_until = time.time() + duration_seconds
+        if self.status in (KeyStatus.COOLDOWN, KeyStatus.EXHAUSTED) and new_until <= self.cooldown_until:
+            return
+        self.status = KeyStatus.EXHAUSTED
+        self.cooldown_until = new_until
         self.status_message = message
 
     def mark_banned(self, message: str = "") -> None:
@@ -115,12 +190,17 @@ class KeyItem(BaseModel):
         self.status_message = message
 
     def mark_success(self) -> None:
-        """Фиксирует успешный вызов ключа и сбрасывает счетчик ошибок."""
-        self.status = KeyStatus.ACTIVE
-        self.failure_count = 0
+        """Фиксирует успешный вызов ключа.
+
+        Сбрасывает счётчик ошибок только для активного ключа: успех запроса,
+        запущенного до решения о паузе или блокировке, не должен возвращать
+        ключ в ACTIVE до истечения установленной паузы.
+        """
+        if self.status == KeyStatus.ACTIVE:
+            self.failure_count = 0
+            self.status_message = ""
         self.success_count += 1
         self.last_used_at = time.time()
-        self.status_message = ""
 
 
 class KeyPoolProvider:
@@ -207,7 +287,7 @@ class KeyPoolProvider:
             return self._provider_map[key]
 
         if self._provider_factory is None:
-            raise ValueError(f"Отсутствует provider_factory для создания провайдера под ключ {key[:6]}...")
+            raise ValueError(f"Отсутствует provider_factory для создания провайдера под ключ {_key_log_id(key)}")
 
         provider = self._provider_factory(key)
         self._provider_map[key] = provider
@@ -217,7 +297,7 @@ class KeyPoolProvider:
         """Переводит остывшие ключи из кулдауна в активное состояние."""
         for item in self._keys:
             if item.status in (KeyStatus.COOLDOWN, KeyStatus.EXHAUSTED) and now >= item.cooldown_until:
-                self.logger.info("Ключ %s восстановился после кулдауна.", item.key[:6] + "...")
+                self.logger.info("Ключ %s восстановился после кулдауна.", _key_log_id(item.key))
                 item.status = KeyStatus.ACTIVE
                 item.cooldown_until = 0.0
                 item.status_message = ""
@@ -290,17 +370,122 @@ class KeyPoolProvider:
             provider = self._get_provider_for_key(chosen.key)
             return chosen, provider
 
+    @staticmethod
+    def _supports_multimodal(provider: LLMProvider, *, require_packer: bool = True) -> bool:
+        """Проверяет, пригоден ли провайдер для мультимодального запроса.
+
+        Args:
+            provider: Проверяемый провайдер.
+            require_packer: Нужна ли упаковка изображений (для ``MultimodalRequest``).
+                Для готовых сообщений с изображениями достаточно, чтобы провайдер
+                не запрещал vision.
+
+        Returns:
+            True, если провайдер может обработать запрос с изображениями.
+        """
+        if isinstance(provider, KeyPoolProvider):
+            return provider._has_multimodal_candidates(require_packer=require_packer)
+        if getattr(provider, "supports_vision", None) is False:
+            return False
+        if not require_packer:
+            return True
+        packer = getattr(provider, "pack_multimodal_prompt", None)
+        return callable(packer)
+
+    @staticmethod
+    def _pack_for_provider(provider: LLMProvider, request: MultimodalRequest) -> object:
+        """Упаковывает мультимодальный запрос в формат конкретного провайдера.
+
+        Args:
+            provider: Провайдер, выбранный для выполнения попытки.
+            request: Отложенный мультимодальный запрос.
+
+        Returns:
+            Упакованный запрос для провайдера.
+
+        Raises:
+            UnsupportedCapabilityError: Если провайдер не поддерживает изображения.
+        """
+        packer = getattr(provider, "pack_multimodal_prompt", None)
+        if not callable(packer) or getattr(provider, "supports_vision", None) is False:
+            raise UnsupportedCapabilityError(
+                f"Провайдер '{type(provider).__name__}' не поддерживает vision/изображения"
+            )
+        return packer(request.prompt, request.images)
+
+    def _known_providers(self) -> list[LLMProvider]:
+        """Возвращает известных провайдеров пула (с фабрикой — создаёт при необходимости)."""
+        providers: list[LLMProvider] = []
+        for item in self._keys:
+            provider = self._provider_map.get(item.key)
+            if provider is None and self._provider_factory is not None:
+                try:
+                    provider = self._get_provider_for_key(item.key)
+                except Exception:
+                    continue
+            if provider is not None:
+                providers.append(provider)
+        return providers
+
+    @property
+    def supports_vision(self) -> bool:
+        """Есть ли в пуле провайдер с упаковщиком изображений и разрешённым vision.
+
+        Возвращает False, если ни один провайдер пула не умеет упаковывать
+        изображения или им явно отключён vision. Позволяет оркестратору отклонить
+        запрос до чтения файлов изображений.
+        """
+        return self._has_multimodal_candidates(require_packer=True)
+
+    def _has_multimodal_candidates(self, *, require_packer: bool = True) -> bool:
+        """Проверяет наличие в пуле vision-провайдеров независимо от доступности ключей.
+
+        Args:
+            require_packer: Требовать ли метод упаковки изображений.
+
+        Returns:
+            True, если хотя бы у одного провайдера пула есть vision-возможности.
+        """
+        return any(
+            self._supports_multimodal(provider, require_packer=require_packer) for provider in self._known_providers()
+        )
+
+    @property
+    def supports_batch_lists(self) -> bool:
+        """Признак поддержки списков-батчей всеми известными провайдерами пула.
+
+        Returns:
+            True, если известные провайдеры пула (включая создаваемые фабрикой)
+            не запрещают батч-списки; False, если список провайдеров пуст или
+            хотя бы один провайдер их не поддерживает.
+        """
+        providers = self._known_providers()
+        if not providers:
+            return False
+        return all(getattr(provider, "supports_batch_lists", True) is not False for provider in providers)
+
     async def execute(self, data: object) -> object:
         """Выполняет запрос с автоматической прозрачной ротацией ключей при сбоях.
 
+        Для мультимодального запроса (``MultimodalRequest`` или готовые сообщения
+        с изображениями) провайдеры без поддержки vision пропускаются:
+        выбирается следующий доступный провайдер пула.
+
         Args:
-            data: Данные запроса для провайдера.
+            data: Данные запроса для провайдера или отложенный ``MultimodalRequest``.
 
         Returns:
             Ответ от модели.
+
+        Raises:
+            NoActiveKeysError: Если ни один ключ не смог обработать запрос.
+            UnsupportedCapabilityError: Если для мультимодального запроса в пуле нет подходящих провайдеров.
         """
         attempted_keys: set[str] = set()
         last_error: Exception | None = None
+        is_deferred = isinstance(data, MultimodalRequest)
+        contains_images = _data_contains_images(data)
+        saw_unsupported = False
 
         while len(attempted_keys) < len(self._keys):
             try:
@@ -308,14 +493,37 @@ class KeyPoolProvider:
             except NoActiveKeysError as e:
                 if last_error is not None:
                     raise last_error from e
+                if saw_unsupported and not self._has_multimodal_candidates(require_packer=is_deferred):
+                    raise UnsupportedCapabilityError(
+                        "Пул не содержит провайдеров с поддержкой vision/изображений"
+                    ) from e
                 raise
 
             attempted_keys.add(key_item.key)
 
+            if contains_images and not self._supports_multimodal(provider, require_packer=is_deferred):
+                saw_unsupported = True
+                self.logger.info(
+                    "Провайдер %s не поддерживает vision/изображения; пропуск для мультимодального запроса.",
+                    type(provider).__name__,
+                )
+                continue
+
             try:
-                result = await provider.execute(data)
+                request_data = self._pack_for_provider(provider, data) if isinstance(data, MultimodalRequest) else data
+                result = await provider.execute(request_data)
                 key_item.mark_success()
                 return result
+
+            except NoActiveKeysError as err:
+                # Вложенный пул не смог подобрать активный ключ: не исчерпываем
+                # текущий ключ, а пробуем следующий кандидат.
+                last_error = err
+                self.logger.warning(
+                    "Провайдер %s не смог выполнить запрос (нет активных ключей): %s. Пробуем следующий ключ.",
+                    type(provider).__name__,
+                    err,
+                )
 
             except RateLimitError as err:
                 last_error = err
@@ -323,7 +531,7 @@ class KeyPoolProvider:
                 key_item.mark_rate_limited(delay, message=str(err))
                 self.logger.warning(
                     "Ключ %s получил 429 (пауза %.1fс). Ротация на следующий ключ.",
-                    key_item.key[:6] + "...",
+                    _key_log_id(key_item.key),
                     delay,
                 )
 
@@ -332,20 +540,30 @@ class KeyPoolProvider:
                 key_item.mark_exhausted(self.quota_cooldown_hours * 3600.0, message=str(err))
                 self.logger.warning(
                     "Ключ %s исчерпал суточную квоту. Ротация на следующий ключ.",
-                    key_item.key[:6] + "...",
+                    _key_log_id(key_item.key),
                 )
 
             except AuthenticationError as err:
                 last_error = err
                 key_item.mark_banned(message=str(err))
-                self.logger.error("Ключ %s заблокирован (ошибка аутентификации): %s", key_item.key[:6] + "...", err)
+                self.logger.error("Ключ %s заблокирован (ошибка аутентификации): %s", _key_log_id(key_item.key), err)
 
             except ProxyConnectionError as err:
                 last_error = err
                 key_item.mark_rate_limited(10.0, message=str(err))
                 self.logger.warning(
                     "Сетевая ошибка на ключе %s: %s. Пробуем следующий ключ.",
-                    key_item.key[:6] + "...",
+                    _key_log_id(key_item.key),
+                    err,
+                )
+
+            except UnsupportedCapabilityError as err:
+                if not contains_images:
+                    raise
+                saw_unsupported = True
+                self.logger.info(
+                    "Провайдер %s не поддерживает vision/изображения; пропуск для мультимодального запроса: %s",
+                    type(provider).__name__,
                     err,
                 )
 
@@ -355,6 +573,9 @@ class KeyPoolProvider:
 
         if last_error is not None:
             raise last_error
+
+        if saw_unsupported:
+            raise UnsupportedCapabilityError("Пул не содержит провайдеров с поддержкой vision/изображений")
 
         raise NoActiveKeysError("Все ключи в пуле были опробованы и отклонили запрос.")
 
@@ -374,6 +595,30 @@ class KeyPoolProvider:
                 prov = self._get_provider_for_key(item.key)
                 return prov.pack_single_prompt(prompt)
         return prompt
+
+    def pack_multimodal_prompt(self, prompt: str, images: Sequence[ImageInput]) -> object:
+        """Формирует отложенный мультимодальный запрос для выбранного при исполнении провайдера.
+
+        Пул ключей выбирает исполнителя во время ``execute``, поэтому изображения
+        упаковываются под фактически выбранного провайдера, а не под первого в пуле.
+        Изображения заранее нормализуются в неизменяемые байты, чтобы при ротации
+        не перечитывать файл по пути. Нестандартные элементы, которые не удалось
+        нормализовать, сохраняются как есть для пользовательского упаковщика.
+
+        Args:
+            prompt: Текст промпта.
+            images: Изображения для запроса.
+
+        Returns:
+            Обёртка MultimodalRequest со снимком prompt и images.
+        """
+        snapshot: list[ImageInput] = []
+        for image in images:
+            try:
+                snapshot.append(normalize_image(image))
+            except (InvalidRequestError, OSError):
+                snapshot.append(image)
+        return MultimodalRequest(prompt=prompt, images=tuple(snapshot))
 
     def get_status_summary(self) -> dict[str, Any]:
         """Возвращает сводку по состоянию всех ключей в пуле.

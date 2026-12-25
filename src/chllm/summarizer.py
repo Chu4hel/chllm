@@ -7,33 +7,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 from pydantic import BaseModel, Field
 
+from ._logging import setup_logger
 from .batch_processor import AsyncBatchProcessor
 from .chunker import ChunkingConfig, TextChunker
 from .exceptions import CHLLMError
 from .orchestrator import LLMProvider, Orchestrator
-
-try:
-    from chutils.logger import setup_logger
-except ImportError:
-    import logging  # chutils: ignore[ChutilsIntegrationRule]
-
-    def setup_logger(name: str = "chllm") -> Any:
-        """Создает резервный логгер, если chutils не установлен.
-
-        Args:
-            name: Имя логгера.
-
-        Returns:
-            Экземпляр логгера.
-        """
-        return logging.getLogger(name)
-
 
 logger = setup_logger(__name__)
 
@@ -258,7 +243,13 @@ class HierarchicalProcessor:
             await self._notify_progress(on_progress, "single", 1, 1)
             single_template = self.config.single_prompt_template or self.config.map_prompt_template
             prompt = self._format_prompt(single_template, chunks[0], index=1, total=1)
-            result = await self._orchestrator.execute_single(prompt)
+            try:
+                result = await self._orchestrator.execute_single(prompt)
+            except Exception as e:
+                self._logger.error("Ошибка при обработке одиночного чанка: %s", e)
+                if self.config.fail_on_chunk_error:
+                    raise CHLLMError(f"Ошибка обработки чанка 1: {e}") from e
+                return ""
             return result or ""
 
         # 2. Фаза Map: параллельная или последовательная обработка чанков
@@ -294,10 +285,20 @@ class HierarchicalProcessor:
                     index=idx + 1,
                     total=total_chunks,
                 )
-                res = await self._orchestrator.execute_single(prompt)
-                completed_count += 1
-                await self._notify_progress(on_progress, "map", completed_count, total_chunks)
-                return res or ""
+                cancelled = False
+                try:
+                    res = await self._orchestrator.execute_single(prompt)
+                    return res or ""
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
+                finally:
+                    completed_count += 1
+                    if not cancelled:
+                        try:
+                            await self._notify_progress(on_progress, "map", completed_count, total_chunks)
+                        except Exception:
+                            self._logger.warning("Ошибка callback прогресса Map", exc_info=True)
 
             batch_results = await processor.process(
                 list(enumerate(chunks)),
@@ -371,7 +372,13 @@ class HierarchicalProcessor:
                     total=1,
                 )
                 await self._notify_progress(on_progress, "reduce", level, level)
-                final_res = await self._orchestrator.execute_single(prompt)
+                try:
+                    final_res = await self._orchestrator.execute_single(prompt)
+                except Exception as e:
+                    self._logger.error("Ошибка на этапе Reduce (уровень %d): %s", level, e)
+                    if self.config.fail_on_chunk_error:
+                        raise CHLLMError(f"Ошибка на этапе reduce (уровень {level}): {e}") from e
+                    return ""
                 return final_res or ""
 
             # Если объем слишком велик для одного промпта, нарезаем промежуточные выжимки на батчи
@@ -395,7 +402,19 @@ class HierarchicalProcessor:
                     total=len(batches),
                 )
                 await self._notify_progress(on_progress, f"reduce_l{level}", b_idx + 1, len(batches))
-                sub_summary = await self._orchestrator.execute_single(reduce_prompt)
+                try:
+                    sub_summary = await self._orchestrator.execute_single(reduce_prompt)
+                except Exception as e:
+                    self._logger.error(
+                        "Ошибка при промежуточном Reduce (уровень %d, группа %d/%d): %s",
+                        level,
+                        b_idx + 1,
+                        len(batches),
+                        e,
+                    )
+                    if self.config.fail_on_chunk_error:
+                        raise CHLLMError(f"Ошибка на этапе reduce (уровень {level}, группа {b_idx + 1}): {e}") from e
+                    continue
                 if sub_summary and sub_summary.strip():
                     next_level_summaries.append(sub_summary)
 
@@ -414,7 +433,13 @@ class HierarchicalProcessor:
             index=1,
             total=1,
         )
-        final_result = await self._orchestrator.execute_single(final_prompt)
+        try:
+            final_result = await self._orchestrator.execute_single(final_prompt)
+        except Exception as e:
+            self._logger.error("Ошибка на финальном этапе Reduce: %s", e)
+            if self.config.fail_on_chunk_error:
+                raise CHLLMError(f"Ошибка на финальном этапе reduce: {e}") from e
+            return ""
         return final_result or ""
 
 
@@ -508,12 +533,24 @@ class ChainedSummarizer(HierarchicalProcessor):
             single_template = self.config.single_prompt_template or self.config.map_prompt_template
             prompt = self._format_prompt(single_template, chunks[0], index=1, total=1)
             await self._notify_progress(on_progress, "refine", 1, 1)
-            result = await self._orchestrator.execute_single(prompt)
+            try:
+                result = await self._orchestrator.execute_single(prompt)
+            except Exception as e:
+                self._logger.error("Ошибка при обработке одиночного чанка: %s", e)
+                if self.config.fail_on_chunk_error:
+                    raise CHLLMError(f"Ошибка обработки чанка 1: {e}") from e
+                return ""
             return result or ""
 
         # Шаг 1: Начальная выжимка первого чанка
         first_prompt = self._format_prompt(self.config.map_prompt_template, chunks[0], index=1, total=total)
-        current_summary = await self._orchestrator.execute_single(first_prompt) or ""
+        try:
+            current_summary = await self._orchestrator.execute_single(first_prompt) or ""
+        except Exception as e:
+            self._logger.error("Ошибка при уточняющей суммаризации чанка 1/%d: %s", total, e)
+            if self.config.fail_on_chunk_error:
+                raise CHLLMError(f"Ошибка в этапе refine на чанке 1: {e}") from e
+            current_summary = ""
         await self._notify_progress(on_progress, "refine", 1, total)
 
         # Шаг 2..N: Последовательное уточнение

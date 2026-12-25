@@ -12,13 +12,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-chutils = ["chutils>=3.5.0"]
+chutils = ["chutils>=4.2.0"]
 tokens = ["tiktoken>=0.7.0"]
 gemini = ["google-genai>=3.12.0"]
 router = ["httpx>=0.27.0"]
 smolagents = ["smolagents>=1.26.0"]
 all = [
-    "chutils>=3.5.0",
+    "chutils>=4.2.0",
     "tiktoken>=0.7.0",
     "google-genai>=3.12.0",
     "httpx>=0.27.0",
@@ -33,7 +33,7 @@ dev = [
     "pytest-cov>=5.0.0",
     "ruff>=0.8.0",
     "mypy>=1.10.0",
-    "chutils[rich]>=3.5.0",
+    "chutils[rich]>=4.2.0",
     "httpx>=0.27.0",
     "google-genai>=3.12.0",
 ]
@@ -82,3 +82,10 @@ branch = true
 [tool.coverage.report]
 show_missing = true
 skip_covered = true
+
+# Карта синхронизации FileDependencySyncRule: изменение источника требует обновления связанных файлов.
+[tool.chutils.ai-lint.dependencies]
+"src/chllm/**/*.py" = ["README.md", "AGENTS.md", "src/chllm/antigravity.md"]
+"pyproject.toml" = ["README.md", "uv.lock"]
+".github/workflows/ci.yml" = ["CONTRIBUTING.md", "scripts/check_file_dependencies.py", "tests/test_file_dependencies.py"]
+"examples/**/*.py" = ["README.md"]

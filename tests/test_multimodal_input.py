@@ -35,10 +35,15 @@ async def test_execute_structured_has_images_parameter():
 @pytest.mark.asyncio
 async def test_execute_single_with_images_raises_explicit_error_for_text_only_provider():
     """Для провайдера без vision вызывающий код получает явную ошибку, а не TypeError."""
-    mock_provider = MagicMock()
-    mock_provider.pack_single_prompt = lambda p: p
-    mock_provider.execute = AsyncMock(return_value="ok")
-    orchestrator = Orchestrator(mock_provider)
+
+    class _TextOnlyProvider:
+        def pack_single_prompt(self, prompt: str) -> str:
+            return prompt
+
+        async def execute(self, data: object) -> str:
+            return "ok"
+
+    orchestrator = Orchestrator(_TextOnlyProvider())
 
     with pytest.raises(Exception) as exc_info:
         await orchestrator.execute_single("Опиши картинку", images=[IMAGE_DATA_URL])  # type: ignore[call-arg]

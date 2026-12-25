@@ -37,6 +37,7 @@ from chllm.multimodal import (
     build_gemini_contents_from_messages,
     normalize_image,
     normalize_images,
+    split_gemini_system_instruction,
 )
 from chllm.orchestrator import Orchestrator
 from chllm.providers.callable import GenericCallableProvider
@@ -732,17 +733,28 @@ async def test_pool_continues_after_nested_pool_rejects_vision() -> None:
 
 
 @pytest.mark.asyncio
-async def test_pool_batch_support_reflects_last_selected_provider() -> None:
-    """supports_batch_lists пула отражает провайдера последней попытки."""
+async def test_pool_batch_support_requires_all_known_providers() -> None:
+    """supports_batch_lists пула истинно только если все известные провайдеры поддерживают батчи."""
     batch_provider = _PoolStubProvider("batch")
     text_provider = _PoolStubProvider("text")
     text_provider.supports_batch_lists = False  # type: ignore[attr-defined]
     pool = KeyPoolProvider.from_providers([batch_provider, text_provider], strategy=RotationStrategy.ROUND_ROBIN)
 
-    assert await pool.execute("раз") == "batch:раз"
-    assert pool.supports_batch_lists is True
-    assert await pool.execute("два") == "text:два"
     assert pool.supports_batch_lists is False
+    assert await pool.execute("раз") == "batch:раз"
+    assert pool.supports_batch_lists is False
+
+    single_pool = KeyPoolProvider.from_providers([batch_provider], strategy=RotationStrategy.ROUND_ROBIN)
+    assert single_pool.supports_batch_lists is True
+
+
+@pytest.mark.asyncio
+async def test_pool_batch_support_uses_provider_factory_before_first_request() -> None:
+    """supports_batch_lists учитывает провайдеров, создаваемых фабрикой, до первого запроса."""
+    batch_provider = _PoolStubProvider("batch")
+    pool = KeyPoolProvider(keys=["key-1"], provider_factory=lambda key: batch_provider)
+
+    assert pool.supports_batch_lists is True
 
 
 @pytest.mark.asyncio
@@ -1476,8 +1488,8 @@ async def test_google_generate_rejects_image_contents_when_vision_disabled() -> 
 
 
 @pytest.mark.asyncio
-async def test_pool_batch_support_updates_after_nested_pool_failure() -> None:
-    """Внешний пул считывает supports_batch_lists вложенного пула после его попытки с ошибкой."""
+async def test_pool_batch_support_checks_nested_pool_capabilities() -> None:
+    """Внешний пул учитывает ограничение батчей вложенного пула до и после запроса."""
     batch_provider = _PoolStubProvider("batch")
     batch_provider.execute = AsyncMock(side_effect=ContentBlockedError("blocked"))  # type: ignore[method-assign]
     text_provider = _PoolStubProvider("text")
@@ -1485,11 +1497,12 @@ async def test_pool_batch_support_updates_after_nested_pool_failure() -> None:
     inner = KeyPoolProvider.from_providers([batch_provider, text_provider], strategy=RotationStrategy.PRIORITY)
     outer = KeyPoolProvider.from_providers([inner], strategy=RotationStrategy.PRIORITY)
 
+    assert inner.supports_batch_lists is False
     assert outer.supports_batch_lists is False
     with pytest.raises(ContentBlockedError):
         await outer.execute(["a", "b"])
-    assert inner.supports_batch_lists is True
-    assert outer.supports_batch_lists is True
+    assert inner.supports_batch_lists is False
+    assert outer.supports_batch_lists is False
 
 
 # ---------------------------------------------------------------------------
@@ -1677,3 +1690,139 @@ def test_mark_exhausted_does_not_downgrade_banned() -> None:
     banned.mark_banned("invalid")
     banned.mark_exhausted(3600.0)
     assert banned.status == KeyStatus.BANNED
+
+
+def test_mark_exhausted_does_not_shorten_longer_cooldown() -> None:
+    """Короткая пауза исчерпания квоты не сокращает установленный длинный COOLDOWN."""
+    item = KeyItem(key="l")
+    item.mark_rate_limited(600.0, message="rate limit")
+    long_until = item.cooldown_until
+
+    item.mark_exhausted(10.0, message="quota")
+
+    assert item.status == KeyStatus.COOLDOWN
+    assert item.cooldown_until == long_until
+    assert item.status_message == "rate limit"
+
+
+def test_mark_rate_limited_updates_message_when_extending_exhausted() -> None:
+    """Продление паузы EXHAUSTED более длинным RateLimit обновляет статусное сообщение."""
+    item = KeyItem(key="e")
+    item.mark_exhausted(10.0, message="quota")
+    item.mark_rate_limited(3600.0, message="rate limit")
+
+    assert item.status == KeyStatus.EXHAUSTED
+    assert item.status_message == "rate limit"
+
+
+@pytest.mark.asyncio
+async def test_pool_routes_camelcase_native_image_to_vision_provider() -> None:
+    """Пул распознаёт camelCase inlineData/mimeType и направляет запрос vision-провайдеру."""
+    text_only = _PoolStubProvider("textonly", supports_vision=False)
+    vision = _PoolStubProvider("vision", supports_vision=True)
+    pool = KeyPoolProvider.from_providers([text_only, vision], strategy=RotationStrategy.ROUND_ROBIN)
+    content = {
+        "role": "user",
+        "parts": [{"inlineData": {"mimeType": "image/png", "data": b"\x89PNG\r\n\x1a\nfake"}}],
+    }
+
+    result = await pool.execute(content)
+
+    assert text_only.received == []
+    assert vision.received == [content]
+    assert result.startswith("vision:")
+
+
+@pytest.mark.asyncio
+async def test_pool_and_orchestrator_find_instance_packer() -> None:
+    """Упаковщик, заданный на экземпляре, используется пулом и оркестратором."""
+    received: list[object] = []
+
+    class _InstancePacker:
+        def __init__(self) -> None:
+            self.pack_multimodal_prompt = lambda prompt, images: {
+                "prompt": prompt,
+                "images": list(images),
+            }
+
+        def pack_single_prompt(self, prompt: str) -> str:
+            return prompt
+
+        async def execute(self, data: object) -> str:
+            received.append(data)
+            return "ok"
+
+    provider = _InstancePacker()
+    pool = KeyPoolProvider.from_providers([provider])
+    request = pool.pack_multimodal_prompt("Опиши", ["img"])
+
+    assert await pool.execute(request) == "ok"
+    assert received[-1] == {"prompt": "Опиши", "images": ["img"]}
+
+    orchestrator = Orchestrator(provider)
+    assert await orchestrator.execute_single("Опиши", images=["img"]) == "ok"
+    assert received[-1] == {"prompt": "Опиши", "images": ["img"]}
+
+
+@pytest.mark.asyncio
+async def test_execute_structured_snapshot_ignores_oserror(monkeypatch: pytest.MonkeyPatch) -> None:
+    """OSError при чтении изображения не прерывает снимок — исходный элемент передаётся упаковщику."""
+    import chllm.orchestrator as orchestrator_module
+
+    def deny_normalize(image: object) -> object:
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(orchestrator_module, "normalize_image", deny_normalize)
+
+    class _Product(BaseModel):
+        title: str
+
+    provider = _MultimodalStubProvider()
+
+    async def fake_execute(data: object) -> str:
+        provider.received.append(data)
+        return '{"items": [{"title": "A"}]}'
+
+    provider.execute = fake_execute  # type: ignore[method-assign]
+    orchestrator = Orchestrator(provider)
+
+    result = await orchestrator.execute_structured("Опиши", _Product, images=["missing.png"])
+
+    assert [item.title for item in result] == ["A"]
+    assert provider.received[0] == {"prompt": "Опиши", "images": ["missing.png"]}
+
+
+def test_too_many_requests_in_exception_text_without_status_maps_to_rate_limit() -> None:
+    """Фраза Too Many Requests в тексте без HTTP-статуса классифицируется как RateLimitError."""
+
+    class _ClientError(Exception):
+        pass
+
+    with pytest.raises(RateLimitError):
+        handle_openai_api_error(_ClientError("Too Many Requests"))
+
+
+def test_custom_timeout_like_name_is_not_treated_as_timeout() -> None:
+    """Пользовательское исключение со словом Timeout в имени не считается таймаутом запроса."""
+
+    class BusinessTimeoutError(Exception):
+        pass
+
+    with pytest.raises(CHLLMError) as exc_info:
+        handle_openai_api_error(BusinessTimeoutError("business rule"))
+
+    assert not isinstance(exc_info.value, ProxyConnectionError)
+
+
+def test_gemini_helpers_handle_system_role_case_insensitive() -> None:
+    """System в любом регистре выносится в system_instruction, а прямой вызов build с system падает."""
+    pytest.importorskip("google.genai.types")
+    system, dialog = split_gemini_system_instruction(
+        [{"role": "System", "content": "инструкция"}, {"role": "User", "content": "вопрос"}]
+    )
+
+    assert system == "инструкция"
+    assert len(dialog) == 1
+
+    with pytest.raises(InvalidRequestError):
+        build_gemini_contents_from_messages([{"role": "SYSTEM", "content": "инструкция"}])

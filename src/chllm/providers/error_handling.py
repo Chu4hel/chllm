@@ -188,7 +188,17 @@ def _is_timeout_error(exc: BaseException) -> bool:
     """
     if isinstance(exc, (asyncio.TimeoutError, TimeoutError, asyncio.CancelledError)):
         return True
-    return any("timeout" in cls.__name__.lower() for cls in type(exc).__mro__)
+    timeout_types = {
+        "Timeout",
+        "TimeoutException",
+        "TimeoutError",
+        "APITimeoutError",
+        "ReadTimeout",
+        "ConnectTimeout",
+        "WriteTimeout",
+        "PoolTimeout",
+    }
+    return any(cls.__name__ in timeout_types for cls in type(exc).__mro__)
 
 
 def handle_openai_api_error(e: BaseException) -> NoReturn:
@@ -332,7 +342,11 @@ def handle_openai_api_error(e: BaseException) -> NoReturn:
     # Стандартную HTTP reason phrase («429 Too Many Requests») не считаем признаком
     # минутного лимита — учитываем её только в теле ответа сервера.
     rate_limit_keywords = ("rate limit", "rpm", "tpm", "per minute")
-    is_explicit_rate_limit = any(kw in search_text for kw in rate_limit_keywords) or "too many requests" in body_search
+    is_explicit_rate_limit = (
+        any(kw in search_text for kw in rate_limit_keywords)
+        or "too many requests" in body_search
+        or (status_code is None and "too many requests" in search_text)
+    )
     quota_keywords = (
         "per day",
         "daily quota",

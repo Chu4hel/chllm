@@ -289,7 +289,10 @@ class HierarchicalProcessor:
                     return res or ""
                 finally:
                     completed_count += 1
-                    await self._notify_progress(on_progress, "map", completed_count, total_chunks)
+                    try:
+                        await self._notify_progress(on_progress, "map", completed_count, total_chunks)
+                    except Exception:
+                        self._logger.warning("Ошибка callback прогресса Map", exc_info=True)
 
             batch_results = await processor.process(
                 list(enumerate(chunks)),

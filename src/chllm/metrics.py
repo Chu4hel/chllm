@@ -192,6 +192,9 @@ class TokenCounter:
                 return self._encoding
             try:
                 self._encoding = self._load_tiktoken_encoding()
+            except Exception as exc:
+                logger.warning("Не удалось загрузить кодировку tiktoken: %s. Используется эвристика.", exc)
+                self._encoding = None
             finally:
                 self._encoding_loaded = True
             return self._encoding

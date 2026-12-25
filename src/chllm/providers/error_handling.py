@@ -11,7 +11,8 @@ import contextlib
 import json
 import math
 import re
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any, NoReturn
@@ -27,6 +28,21 @@ from ..exceptions import (
     RateLimitError,
     ServiceUnavailableError,
 )
+
+_chutils_utc_now: Callable[[], datetime] | None = None
+try:
+    from chutils.time import utc_now as _chutils_utc_now_impl
+except ImportError:
+    pass
+else:
+    _chutils_utc_now = _chutils_utc_now_impl
+
+
+def _utc_now() -> datetime:
+    """Возвращает текущее время в UTC через chutils или стандартную библиотеку."""
+    if _chutils_utc_now is not None:
+        return _chutils_utc_now()
+    return datetime.fromtimestamp(time.time(), tz=UTC)
 
 
 def build_openai_raw_fragment(message: Any) -> str | None:
@@ -138,7 +154,7 @@ def _extract_retry_after(response: Any) -> float | None:
         return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=UTC)
-    return max(0.0, (parsed - datetime.now(UTC)).total_seconds())
+    return max(0.0, (parsed - _utc_now()).total_seconds())
 
 
 def _structured_error_codes(exc: BaseException, response_text: str) -> set[str]:

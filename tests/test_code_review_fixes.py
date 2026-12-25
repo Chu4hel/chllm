@@ -56,6 +56,7 @@ from chllm.summarizer import HierarchicalProcessor, MapReduceConfig
 
 def test_atomic_write_uses_short_temp_prefix(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Временный файл не наследует длину имени цели и имеет короткий префикс."""
+    monkeypatch.setattr(fs_module, "_atomic_write_impl", None)
     captured: dict[str, object] = {}
     real_mkstemp = fs_module.tempfile.mkstemp
 
@@ -73,8 +74,9 @@ def test_atomic_write_uses_short_temp_prefix(tmp_path, monkeypatch: pytest.Monke
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX-права файлов")
-def test_atomic_write_creates_private_file(tmp_path) -> None:
+def test_atomic_write_creates_private_file(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Запись создаёт файл с правами только для владельца (0600)."""
+    monkeypatch.setattr(fs_module, "_atomic_write_impl", None)
     target = tmp_path / "secret.json"
     fs_module.atomic_write(target, "{}")
 

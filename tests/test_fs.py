@@ -33,6 +33,7 @@ def test_atomic_write_respects_encoding(tmp_path: Path) -> None:
 
 
 def test_atomic_write_retries_replace_on_permission_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fs_module, "_atomic_write_impl", None)
     target = tmp_path / "locked.txt"
     attempts = {"count": 0}
     real_replace = fs_module.os.replace
@@ -53,6 +54,7 @@ def test_atomic_write_retries_replace_on_permission_error(tmp_path: Path, monkey
 
 
 def test_atomic_write_raises_after_all_replace_attempts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fs_module, "_atomic_write_impl", None)
     target = tmp_path / "always_locked.txt"
     attempts = {"count": 0}
 
@@ -86,11 +88,19 @@ def test_ensure_dir_delegates_to_chutils_impl(tmp_path: Path, monkeypatch: pytes
     assert calls == [target]
 
 
-def test_atomic_write_does_not_delegate_to_chutils(tmp_path: Path) -> None:
-    """Запись всегда идёт через локальную реализацию, даже если chutils установлен."""
-    assert not hasattr(fs_module, "_atomic_write_impl")
-    target = tmp_path / "local.txt"
+def test_atomic_write_delegates_to_chutils_impl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """При наличии chutils запись делегируется его atomic_write."""
+    calls: list[tuple[str | Path, object, str | None]] = []
+
+    def fake_impl(path: str | Path, content: object, encoding: str = "utf-8") -> None:
+        calls.append((path, content, encoding))
+        Path(path).write_text(str(content), encoding=encoding)
+
+    monkeypatch.setattr(fs_module, "_atomic_write_impl", fake_impl)
+    target = tmp_path / "delegated.txt"
     fs_module.atomic_write(target, "текст")
+
+    assert calls == [(target, "текст", "utf-8")]
     assert target.read_text(encoding="utf-8") == "текст"
 
 
@@ -98,6 +108,7 @@ def test_atomic_write_does_not_close_reused_descriptor_on_replace_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Ошибка os.replace не закрывает чужой файл, получивший номер временного fd."""
+    monkeypatch.setattr(fs_module, "_atomic_write_impl", None)
     target = tmp_path / "always_locked.txt"
     other = tmp_path / "other.txt"
     temp_fds: list[int] = []

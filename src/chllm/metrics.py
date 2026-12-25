@@ -16,6 +16,7 @@ logger = setup_logger("chllm.metrics")
 
 # Предел ожидания сетевой загрузки кодировки tiktoken (в tiktoken 0.7.0
 # requests.get вызывается без timeout, поэтому зависание контролируем сами).
+
 _TIKTOKEN_LOAD_TIMEOUT = 10.0
 _loader_lock = threading.Lock()
 _pending_load_thread: threading.Thread | None = None

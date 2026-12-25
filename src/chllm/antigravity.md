@@ -64,6 +64,9 @@
 17. **Agent (agent/)**:
     - Совместимый с `ch_agent` пакет для миграции.
 
+18. **Файловые операции (_fs.py)**:
+    - `ensure_dir`, `atomic_write`: используют `chutils.fs` (при `chutils>=4.2.0`), иначе — локальный fallback.
+
 ## Правила использования
 - При работе с ответами LLM всегда использовать RobustLLMParser.
 - Ошибки LLM обрабатывать через иерархию CHLLMError (например, RateLimitError, QuotaExceededError).

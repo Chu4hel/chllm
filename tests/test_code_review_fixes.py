@@ -1730,6 +1730,7 @@ async def test_pool_routes_camelcase_native_image_to_vision_provider() -> None:
 
     assert text_only.received == []
     assert vision.received == [content]
+    assert isinstance(result, str)
     assert result.startswith("vision:")
 
 

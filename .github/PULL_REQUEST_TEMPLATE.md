@@ -1,22 +1,22 @@
-## Описание
+## Description
 
-<!-- Что изменено и зачем. Ссылка на связанную issue: Closes #123 -->
+<!-- What changed and why. Link related issue: Closes #123 -->
 
-## Тип изменения
+## Type of change
 
-- [ ] Исправление бага
-- [ ] Новая функциональность
-- [ ] Документация
-- [ ] Рефакторинг
-- [ ] Другое
+- [ ] Bug fix
+- [ ] New feature
+- [ ] Documentation
+- [ ] Refactoring
+- [ ] Other
 
-## Как проверено
+## How has this been tested?
 
-<!-- Опишите, как вы проверили изменения: тесты, ручной запуск, сценарии -->
+<!-- Describe how you verified the changes: tests, manual run, scenarios -->
 
-## Чек-лист
+## Checklist
 
-- [ ] Тесты проходят
-- [ ] Добавлены или обновлены тесты (если нужно)
-- [ ] Документация обновлена (если нужно)
-- [ ] В изменениях нет секретов, токенов и персональных данных
+- [ ] Tests pass
+- [ ] Tests added or updated (if needed)
+- [ ] Documentation updated (if needed)
+- [ ] No secrets, tokens or personal data in the changes

@@ -1,46 +1,46 @@
-name: Предложение функции
-description: Предложить новую возможность или улучшение
+name: Feature request
+description: Suggest a new feature or improvement
 title: "[Feature]: "
 labels: ["enhancement"]
 body:
   - type: markdown
     attributes:
       value: |
-        Спасибо за идею! Опишите задачу, которую хотите решить, а не только готовое решение — так проще найти лучший вариант.
+        Thanks for the idea! Describe the problem you want to solve, not just the solution — it makes it easier to find the best approach.
   - type: textarea
     id: problem
     attributes:
-      label: Какую проблему это решает?
-      description: Что сейчас неудобно или недостаёт? Опишите сценарий использования.
+      label: What problem does this solve?
+      description: What is inconvenient or missing today? Describe the use case.
     validations:
       required: true
   - type: textarea
     id: solution
     attributes:
-      label: Предлагаемое решение
-      description: Как, по вашему мнению, это должно работать?
+      label: Proposed solution
+      description: How do you think it should work?
     validations:
       required: true
   - type: textarea
     id: alternatives
     attributes:
-      label: Рассмотренные альтернативы
-      description: Какие ещё варианты вы рассматривали и почему они не подходят?
+      label: Alternatives considered
+      description: What other options did you consider and why are they not suitable?
     validations:
       required: false
   - type: textarea
     id: context
     attributes:
-      label: Дополнительный контекст
-      description: Примеры кода, ссылки, скриншоты — что угодно, что поможет понять предложение.
+      label: Additional context
+      description: Code samples, links, screenshots — anything that helps explain the request.
     validations:
       required: false
   - type: checkboxes
     id: checklist
     attributes:
-      label: Чек-лист
+      label: Checklist
       options:
-        - label: Я проверил(а), что похожее предложение ещё не отклонялось и не реализовано
+        - label: I have checked that a similar request has not been proposed or implemented
           required: true
-        - label: Я готов(а) реализовать это изменение и отправить pull request
+        - label: I am willing to implement this change and open a pull request
           required: false

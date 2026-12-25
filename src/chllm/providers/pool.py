@@ -32,12 +32,15 @@ def _field(obj: object, key: str) -> object:
 
 
 def _part_has_image(part: object) -> bool:
-    """Проверяет inline_data/file_data части (объект или Mapping) на MIME ``image/*``."""
-    for attr in ("inline_data", "file_data"):
+    """Проверяет inline_data/file_data части (объект или Mapping) на MIME ``image/*``.
+
+    Поддерживает snake_case и camelCase-формы Gemini (``inlineData``/``mimeType``).
+    """
+    for attr in ("inline_data", "file_data", "inlineData", "fileData"):
         blob = _field(part, attr)
         if blob is None:
             continue
-        mime = _field(blob, "mime_type")
+        mime = _field(blob, "mime_type") or _field(blob, "mimeType")
         if isinstance(mime, str) and mime.startswith("image/"):
             return True
     return False
@@ -67,7 +70,7 @@ def _data_contains_images(data: object) -> bool:
 
     Учитывает отложенный ``MultimodalRequest``, список сообщений Chat API,
     словарь с ``messages``, одиночное сообщение и нативный контент Gemini
-    (``inline_data``/``file_data`` с MIME ``image/*``).
+    (``inline_data``/``file_data`` и camelCase-формы с MIME ``image/*``).
 
     Args:
         data: Данные запроса.
@@ -143,6 +146,7 @@ class KeyItem(BaseModel):
         if self.status == KeyStatus.EXHAUSTED:
             if new_until > self.cooldown_until:
                 self.cooldown_until = new_until
+                self.status_message = message
             return
         if self.status == KeyStatus.COOLDOWN and new_until <= self.cooldown_until:
             return
@@ -163,7 +167,7 @@ class KeyItem(BaseModel):
         if self.status == KeyStatus.BANNED:
             return
         new_until = time.time() + duration_seconds
-        if self.status == KeyStatus.EXHAUSTED and new_until <= self.cooldown_until:
+        if self.status in (KeyStatus.COOLDOWN, KeyStatus.EXHAUSTED) and new_until <= self.cooldown_until:
             return
         self.status = KeyStatus.EXHAUSTED
         self.cooldown_until = new_until
@@ -239,7 +243,6 @@ class KeyPoolProvider:
         self._provider_factory = provider_factory
         self._current_index = 0
         self._lock = asyncio.Lock()
-        self._last_batch_support: bool | None = None
 
         if providers is not None:
             for idx, prov in enumerate(providers):
@@ -380,7 +383,7 @@ class KeyPoolProvider:
             return False
         if not require_packer:
             return True
-        packer = getattr(type(provider), "pack_multimodal_prompt", None)
+        packer = getattr(provider, "pack_multimodal_prompt", None)
         return callable(packer)
 
     @staticmethod
@@ -397,12 +400,12 @@ class KeyPoolProvider:
         Raises:
             UnsupportedCapabilityError: Если провайдер не поддерживает изображения.
         """
-        packer = getattr(type(provider), "pack_multimodal_prompt", None)
+        packer = getattr(provider, "pack_multimodal_prompt", None)
         if not callable(packer) or getattr(provider, "supports_vision", None) is False:
             raise UnsupportedCapabilityError(
                 f"Провайдер '{type(provider).__name__}' не поддерживает vision/изображения"
             )
-        return packer(provider, request.prompt, request.images)
+        return packer(request.prompt, request.images)
 
     def _known_providers(self) -> list[LLMProvider]:
         """Возвращает известных провайдеров пула (с фабрикой — создаёт при необходимости)."""
@@ -443,16 +446,14 @@ class KeyPoolProvider:
 
     @property
     def supports_batch_lists(self) -> bool:
-        """Признак поддержки списков-батчей провайдером, выбранным в последней попытке.
+        """Признак поддержки списков-батчей всеми известными провайдерами пула.
 
         Returns:
-            Значение ``supports_batch_lists`` выбранного провайдера; если попыток
-            ещё не было — True, только если все известные провайдеры пула
-            поддерживают батч-списки.
+            True, если известные провайдеры пула (включая создаваемые фабрикой)
+            не запрещают батч-списки; False, если список провайдеров пуст или
+            хотя бы один провайдер их не поддерживает.
         """
-        if self._last_batch_support is not None:
-            return self._last_batch_support
-        providers: list[Any] = list(self._provider_map.values())
+        providers = self._known_providers()
         if not providers:
             return False
         return all(getattr(provider, "supports_batch_lists", True) is not False for provider in providers)
@@ -564,11 +565,6 @@ class KeyPoolProvider:
                 # Ошибки, не связанные с ключом (например, ContentBlockedError), пробрасываем без ротации
                 raise
 
-            finally:
-                # Вложенный пул меняет supports_batch_lists внутри execute, поэтому
-                # считываем актуальное значение после попытки (в том числе с ошибкой).
-                self._last_batch_support = getattr(provider, "supports_batch_lists", True) is not False
-
         if last_error is not None:
             raise last_error
 
@@ -614,7 +610,7 @@ class KeyPoolProvider:
         for image in images:
             try:
                 snapshot.append(normalize_image(image))
-            except InvalidRequestError:
+            except (InvalidRequestError, OSError):
                 snapshot.append(image)
         return MultimodalRequest(prompt=prompt, images=tuple(snapshot))
 

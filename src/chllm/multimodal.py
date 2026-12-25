@@ -272,7 +272,7 @@ def split_gemini_system_instruction(
     system_parts: list[str] = []
     dialog: list[Mapping[str, Any]] = []
     for message in messages:
-        if str(message.get("role", "user")) != "system":
+        if str(message.get("role", "user")).strip().lower() != "system":
             dialog.append(message)
             continue
         content = message.get("content")
@@ -294,19 +294,25 @@ def build_gemini_contents_from_messages(messages: Sequence[Mapping[str, Any]]) -
 
     Args:
         messages: Сообщения с ролями и текстом или content-блоками.
-            Сообщения с ролью ``system`` пропускаются — их следует передавать
-            через :func:`split_gemini_system_instruction` и ``system_instruction``.
 
     Returns:
         Список объектов types.Content.
+
+    Raises:
+        InvalidRequestError: Если встретилось сообщение с ролью ``system`` —
+            его следует передавать через :func:`split_gemini_system_instruction`
+            и параметр ``system_instruction``.
     """
     from google.genai import types
 
     contents: list[Any] = []
     for message in messages:
-        raw_role = str(message.get("role", "user"))
+        raw_role = str(message.get("role", "user")).strip().lower()
         if raw_role == "system":
-            continue
+            raise InvalidRequestError(
+                "Сообщения с ролью system следует передавать через split_gemini_system_instruction "
+                "и параметр system_instruction."
+            )
         role = "model" if raw_role == "assistant" else "user"
         raw_content = message.get("content")
         parts: list[Any] = []

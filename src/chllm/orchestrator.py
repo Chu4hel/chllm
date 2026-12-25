@@ -50,7 +50,14 @@ def _is_message_history(data: object) -> bool:
     """
     if not isinstance(data, list) or not data:
         return False
-    return all(isinstance(item, Mapping) and "role" in item and "content" in item for item in data)
+    valid_roles = {"system", "user", "assistant", "tool", "developer"}
+    return all(
+        isinstance(item, Mapping)
+        and "role" in item
+        and "content" in item
+        and str(item["role"]).strip().lower() in valid_roles
+        for item in data
+    )
 
 
 def _extract_text_from_result(result: Any) -> str:
@@ -239,12 +246,12 @@ class Orchestrator:
             return ""
 
         if images:
-            packer = getattr(type(self._provider), "pack_multimodal_prompt", None)
+            packer = getattr(self._provider, "pack_multimodal_prompt", None)
             if not callable(packer) or getattr(self._provider, "supports_vision", None) is False:
                 raise UnsupportedCapabilityError(
                     f"Провайдер '{type(self._provider).__name__}' не поддерживает vision/изображения"
                 )
-            request_data = packer(self._provider, prompt, images)
+            request_data = packer(prompt, images)
         else:
             # Провайдер сам знает, как превратить строку в нужный ему объект
             request_data = self._provider.pack_single_prompt(prompt)
@@ -281,7 +288,8 @@ class Orchestrator:
             Список валидированных объектов целевой модели.
 
         Raises:
-            ParsingError: Если после всех попыток коррекции не удалось получить валидные данные.
+            ParsingError: Если после всех попыток коррекции не удалось получить валидные данные,
+                а также сразу при пустом ответе модели (без self-correction).
             UnsupportedCapabilityError: Если провайдер не поддерживает изображения.
             CHLLMError: Ошибки вызова провайдера пробрасываются без self-correction.
         """
@@ -293,7 +301,7 @@ class Orchestrator:
         if images:
             # Сначала проверяем возможность провайдера, чтобы не читать изображения
             # для провайдеров с supports_vision=False.
-            packer = getattr(type(self._provider), "pack_multimodal_prompt", None)
+            packer = getattr(self._provider, "pack_multimodal_prompt", None)
             if not callable(packer) or getattr(self._provider, "supports_vision", None) is False:
                 raise UnsupportedCapabilityError(
                     f"Провайдер '{type(self._provider).__name__}' не поддерживает vision/изображения"
@@ -305,7 +313,7 @@ class Orchestrator:
             for image in images:
                 try:
                     snapshot.append(normalize_image(image))
-                except InvalidRequestError:
+                except (InvalidRequestError, OSError):
                     snapshot.append(image)
             images = tuple(snapshot)
 

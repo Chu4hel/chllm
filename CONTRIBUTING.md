@@ -44,6 +44,12 @@ uv run pytest --cov=chllm --cov-report=term-missing --cov-fail-under=70
 
 Базовый набор тестов можно запустить и без опциональных extras: `uv sync` и `uv run pytest`.
 
+Проверка синхронизации зависимостей файлов (правило `FileDependencySyncRule`) относительно базовой ревизии:
+
+```bash
+uv run python scripts/check_file_dependencies.py "origin/master...HEAD"
+```
+
 ## Стиль кода и коммитов
 
 - Следуйте стилю и структуре, принятым в проекте.

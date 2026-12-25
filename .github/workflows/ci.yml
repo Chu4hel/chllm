@@ -15,6 +15,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install uv
         uses: astral-sh/setup-uv@v3
@@ -44,7 +46,20 @@ jobs:
         run: uv run --no-binary-package mypy mypy .
 
       - name: Run chutils dev ai-lint
-        run: uv run chutils dev ai-lint
+        run: uv run chutils dev ai-lint --strict
+
+      - name: Check file dependency sync
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+          else
+            base="${{ github.event.before }}"
+          fi
+          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            echo "Базовая ревизия недоступна — проверка зависимостей файлов пропущена"
+            exit 0
+          fi
+          uv run python scripts/check_file_dependencies.py "$base...HEAD"
 
       - name: Run tests with coverage
         run: uv run pytest --cov=chllm --cov-report=term-missing --cov-fail-under=70

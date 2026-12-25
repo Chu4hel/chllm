@@ -1,3 +1,5 @@
+import asyncio
+import contextlib
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -284,3 +286,34 @@ async def test_refine_first_chunk_error_respects_flag(mock_orchestrator, monkeyp
             await summarizer.summarize_chunks(["Part A", "Part B"])
     else:
         assert await summarizer.summarize_chunks(["Part A", "Part B"]) == "Refined"
+
+
+@pytest.mark.asyncio
+async def test_map_progress_callback_not_awaited_after_cancellation(mock_orchestrator, monkeypatch):
+    """После отмены Map-задачи callback прогресса не запускается и не задерживает отмену."""
+    config = MapReduceConfig(
+        concurrency_limit=2,
+        map_prompt_template="MAP: {text}",
+        reduce_prompt_template="REDUCE: {text}",
+    )
+    processor = HierarchicalProcessor(mock_orchestrator, config=config)
+    started = asyncio.Event()
+    progress_calls: list[tuple[str, int, int]] = []
+
+    async def blocking_execute(prompt: str) -> str:
+        started.set()
+        await asyncio.Event().wait()
+        return ""
+
+    async def blocking_progress(phase: str, current: int, total: int) -> None:
+        progress_calls.append((phase, current, total))
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(mock_orchestrator, "execute_single", blocking_execute)
+    task = asyncio.create_task(processor.process_chunks(["one", "two"], on_progress=blocking_progress))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=1)
+
+    assert progress_calls == []

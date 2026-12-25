@@ -52,6 +52,20 @@ async def test_async_batch_processor_handles_errors():
 
 
 @pytest.mark.asyncio
+async def test_async_batch_processor_return_exceptions_false_raises():
+    """Тест проброса первой ошибки при return_exceptions=False."""
+    processor = AsyncBatchProcessor(concurrency_limit=2)
+
+    async def flaky_task(x: int) -> str:
+        if x == 2:
+            raise ValueError("Bad number 2")
+        return f"OK {x}"
+
+    with pytest.raises(ValueError, match="Bad number 2"):
+        await processor.process([1, 2, 3], flaky_task, return_exceptions=False)
+
+
+@pytest.mark.asyncio
 async def test_async_batch_processor_empty():
     """Тест пустого списка элементов."""
     processor = AsyncBatchProcessor()

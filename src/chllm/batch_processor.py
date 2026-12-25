@@ -71,8 +71,9 @@ class AsyncBatchProcessor:
         Args:
             items: Список элементов для обработки.
             process_fn: Асинхронная функция обработки одного элемента.
-            return_exceptions: Если True, ошибки сохраняются в поле error результата.
-                               Если False, первая же ошибка прерывает весь процесс.
+            return_exceptions: Если True, ошибки сохраняются в поле error результата
+                               и не прерывают обработку остальных элементов. Если False,
+                               первая же ошибка пробрасывается из process.
 
         Returns:
             Список результатов BatchItemResult в том же порядке, что и входные элементы.
@@ -97,5 +98,5 @@ class AsyncBatchProcessor:
                     return BatchItemResult(index=index, input_item=item, error=e)
 
         tasks = [_worker(i, item) for i, item in enumerate(items)]
-        results = await asyncio.gather(*tasks, return_exceptions=not return_exceptions)
+        results = await asyncio.gather(*tasks, return_exceptions=return_exceptions)
         return results  # type: ignore[return-value]

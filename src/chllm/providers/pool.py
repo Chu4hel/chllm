@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import time
 from collections.abc import Callable, Mapping, Sequence
 from enum import StrEnum
@@ -29,6 +30,11 @@ def _field(obj: object, key: str) -> object:
     if isinstance(obj, Mapping):
         return obj.get(key)
     return getattr(obj, key, None)
+
+
+def _key_log_id(key: str) -> str:
+    """Возвращает безопасный для логов идентификатор ключа без фрагментов секрета."""
+    return f"key-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:8]}"
 
 
 def _part_has_image(part: object) -> bool:
@@ -281,7 +287,7 @@ class KeyPoolProvider:
             return self._provider_map[key]
 
         if self._provider_factory is None:
-            raise ValueError(f"Отсутствует provider_factory для создания провайдера под ключ {key[:6]}...")
+            raise ValueError(f"Отсутствует provider_factory для создания провайдера под ключ {_key_log_id(key)}")
 
         provider = self._provider_factory(key)
         self._provider_map[key] = provider
@@ -291,7 +297,7 @@ class KeyPoolProvider:
         """Переводит остывшие ключи из кулдауна в активное состояние."""
         for item in self._keys:
             if item.status in (KeyStatus.COOLDOWN, KeyStatus.EXHAUSTED) and now >= item.cooldown_until:
-                self.logger.info("Ключ %s восстановился после кулдауна.", item.key[:6] + "...")
+                self.logger.info("Ключ %s восстановился после кулдауна.", _key_log_id(item.key))
                 item.status = KeyStatus.ACTIVE
                 item.cooldown_until = 0.0
                 item.status_message = ""
@@ -525,7 +531,7 @@ class KeyPoolProvider:
                 key_item.mark_rate_limited(delay, message=str(err))
                 self.logger.warning(
                     "Ключ %s получил 429 (пауза %.1fс). Ротация на следующий ключ.",
-                    key_item.key[:6] + "...",
+                    _key_log_id(key_item.key),
                     delay,
                 )
 
@@ -534,20 +540,20 @@ class KeyPoolProvider:
                 key_item.mark_exhausted(self.quota_cooldown_hours * 3600.0, message=str(err))
                 self.logger.warning(
                     "Ключ %s исчерпал суточную квоту. Ротация на следующий ключ.",
-                    key_item.key[:6] + "...",
+                    _key_log_id(key_item.key),
                 )
 
             except AuthenticationError as err:
                 last_error = err
                 key_item.mark_banned(message=str(err))
-                self.logger.error("Ключ %s заблокирован (ошибка аутентификации): %s", key_item.key[:6] + "...", err)
+                self.logger.error("Ключ %s заблокирован (ошибка аутентификации): %s", _key_log_id(key_item.key), err)
 
             except ProxyConnectionError as err:
                 last_error = err
                 key_item.mark_rate_limited(10.0, message=str(err))
                 self.logger.warning(
                     "Сетевая ошибка на ключе %s: %s. Пробуем следующий ключ.",
-                    key_item.key[:6] + "...",
+                    _key_log_id(key_item.key),
                     err,
                 )
 

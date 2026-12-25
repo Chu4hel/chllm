@@ -1827,3 +1827,62 @@ def test_gemini_helpers_handle_system_role_case_insensitive() -> None:
 
     with pytest.raises(InvalidRequestError):
         build_gemini_contents_from_messages([{"role": "SYSTEM", "content": "инструкция"}])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        RateLimitError("429", retry_delay=60.0),
+        QuotaExceededError("quota"),
+        AuthenticationError("auth"),
+        ProxyConnectionError("proxy"),
+    ],
+    ids=["rate_limit", "quota", "auth", "proxy"],
+)
+async def test_pool_logs_do_not_expose_api_key_prefix(error: Exception) -> None:
+    """Логи пула содержат безопасный идентификатор ключа, а не фрагмент API-ключа."""
+    secret = "sk-live-super-secret-0123456789"
+    provider = _PoolStubProvider("p")
+    provider.execute = AsyncMock(side_effect=error)  # type: ignore[method-assign]
+    logger = MagicMock()
+    pool = KeyPoolProvider(keys=[secret], provider_factory=lambda key: provider, logger=logger)
+
+    with pytest.raises(type(error)):
+        await pool.execute("ping")
+
+    logged = " ".join(str(call) for call in logger.method_calls)
+    assert secret[:6] not in logged
+    assert "sk-live" not in logged
+    assert "key-" in logged
+
+
+@pytest.mark.asyncio
+async def test_pool_cooldown_recovery_log_does_not_expose_api_key_prefix() -> None:
+    """Лог восстановления ключа после кулдауна не раскрывает префикс API-ключа."""
+    secret = "sk-live-super-secret-0123456789"
+    provider = _PoolStubProvider("p")
+    logger = MagicMock()
+    pool = KeyPoolProvider(keys=[secret], provider_factory=lambda key: provider, logger=logger)
+    item = pool._keys[0]
+    item.status = KeyStatus.COOLDOWN
+    item.cooldown_until = time.time() - 1.0
+
+    await pool.acquire_key()
+
+    logged = " ".join(str(call) for call in logger.method_calls)
+    assert secret[:6] not in logged
+    assert "key-" in logged
+
+
+@pytest.mark.asyncio
+async def test_pool_missing_factory_error_masks_api_key_prefix() -> None:
+    """Ошибка отсутствия provider_factory не содержит префикс API-ключа."""
+    secret = "sk-live-super-secret-0123456789"
+    pool = KeyPoolProvider(keys=[secret])
+
+    with pytest.raises(ValueError) as exc_info:
+        await pool.acquire_key()
+
+    assert secret[:6] not in str(exc_info.value)
+    assert "key-" in str(exc_info.value)

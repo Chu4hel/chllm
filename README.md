@@ -33,6 +33,15 @@ uv add "chllm[chutils]"
 # С точным подсчетом токенов через tiktoken
 uv add "chllm[tokens]"
 
+# Провайдер Google Gemini (google-genai)
+uv add "chllm[gemini]"
+
+# HTTP-клиент для OpenAI-совместимых шлюзов (httpx)
+uv add "chllm[router]"
+
+# Интеграция со smolagents
+uv add "chllm[smolagents]"
+
 # Полный набор
 uv add "chllm[all]"
 ```
@@ -67,7 +76,7 @@ uv add "chllm[all]"
 
 ### 4. Провайдеры-адаптеры (`chllm.providers`)
 Готовые провайдеры для быстрого старта с протоколом `LLMProvider`:
-- `GenericCallableProvider`: оборачивает любую функцию или корутину `async def (payload) -> response`.
+- `GenericCallableProvider`: оборачивает любую асинхронную функцию (корутину) с сигнатурой `async def (payload) -> response`.
 - `OpenAICompatibleProvider`: адаптер для любых OpenAI-совместимых клиентов (`AsyncOpenAI`, LiteLLM, vLLM, Ollama, DeepSeek).
 - `OpenAIRouterProvider`: прямой HTTP-клиент для OpenAI-совместимых шлюзов и роутеров через `httpx`.
 - `GoogleGenAIProvider`: провайдер для Google Gemini через SDK `google-genai`.
@@ -86,7 +95,7 @@ uv add "chllm[all]"
 ### 7. Metrics & Token Estimation (`chllm.metrics`)
 Контроль расхода токенов:
 - `TokenCounter`: поддержка эвристического расчета для русского и английского языков, а также токенизатора `tiktoken` (если установлен extra `tokens`; при его отсутствии используется эвристика).
-- `estimate_completion_tokens`: прогнозирование объема ответа с учетом коэффициента языкового расширения и оверхеда схемы.
+- `TokenCounter.estimate_completion_tokens`: прогнозирование объема ответа с учетом коэффициента языкового расширения и оверхеда схемы.
 
 ```python
 from chllm.metrics import TokenCounter
@@ -246,13 +255,14 @@ for res in results:
 - `SkillRegistry`, `SkillValidator`, `TriggerRegistry`, `TextCommandTrigger`.
 
 ### 11. Chunker & Summarizer (`chllm.chunker`, `chllm.summarizer`)
-- `TextChunker`, `TokenChunker`, `HierarchicalProcessor`, `ChainedSummarizer`.
+- `TextChunker` (псевдоним: `TokenChunker`), `HierarchicalProcessor`, `ChainedSummarizer`.
 
 ### 12. CLI Tools (`chllm.tools`)
 - `CliTool`, `CliToolConfig`: оболочка внешних CLI-инструментов.
 
-### 13. smolagents Integration (`chllm.integrations.smolagents`, `chllm.agent`)
-- `WebChatSmolModel`, `BufferSmolModel`, `BaseSmolToolAdapter`, `@agent_tool`, `AgentTeam`.
+### 13. smolagents Integration (`chllm.integrations.smolagents`, `chllm.agent`, `chllm.teams`)
+- `WebChatSmolModel`, `BufferSmolModel`, `BaseSmolToolAdapter`, `@agent_tool` — интеграция smolagents (extra `smolagents`).
+- `AgentTeam`, `AgentSpec` — шаблоны мультиагентных команд (Multi-Agent Teams) в `chllm.teams`; `AgentTeam` также доступен как `chllm.agent.AgentTeam` при установленном `smolagents`.
 
 ---
 
@@ -260,7 +270,7 @@ for res in results:
 
 - **Стабильный публичный API** — имена, экспортируемые из корневого пакета `chllm` (`chllm.__all__`), включая протокол `LLMProvider`, исключения и модели.
 - **Внутренние модули** (`_*.py`, вспомогательные модули провайдеров вроде `providers/error_handling.py`, `providers/google_errors.py`, `providers/google_capabilities.py`, `integrations/smolagents/_coroutines.py`) не являются публичным API и могут изменяться без предупреждения.
-- **Периферийные подсистемы** (`chllm.agentic`, `chllm.buffer`, `chllm.skills`, `chllm.triggers`, `chllm.integrations`, слой совместимости `chllm.agent`) развиваются вместе с пакетом, но могут меняться быстрее ядра.
+- **Периферийные подсистемы** (`chllm.agentic`, `chllm.buffer`, `chllm.skills`, `chllm.triggers`, `chllm.integrations`, `chllm.teams`, слой совместимости `chllm.agent`) развиваются вместе с пакетом, но могут меняться быстрее ядра.
 - До версии 1.0 возможны обратно несовместимые изменения в минорных релизах; они фиксируются в описании релиза.
 
 ---

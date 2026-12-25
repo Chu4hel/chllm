@@ -29,11 +29,27 @@
 
 Небольшие pull request'ы с одним логическим изменением ревьюить проще и быстрее.
 
+## Локальные проверки
+
+Перед отправкой PR выполните проверки, которые запускаются в CI:
+
+```bash
+uv sync --all-extras
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy .
+uv run chutils dev ai-lint
+uv run pytest --cov=chllm --cov-report=term-missing --cov-fail-under=70
+```
+
+Базовый набор тестов можно запустить и без опциональных extras: `uv sync` и `uv run pytest`.
+
 ## Стиль кода и коммитов
 
 - Следуйте стилю и структуре, принятым в проекте.
 - Сообщения коммитов — в формате [Conventional Commits](https://www.conventionalcommits.org/):
-  `feat(scope): add new option`, `fix(scope): handle empty input`, `docs: update README`.
+  теги на английском, описание на русском в повелительном наклонении:
+  `feat(scope): Добавить новую опцию`, `fix(scope): Обработать пустой ввод`, `docs: Обновить README`.
 - Не смешивайте в одном PR переформатирование всего кода и функциональные изменения.
 
 ## Вопросы
